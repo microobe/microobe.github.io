@@ -5,12 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>SCF: Super Combo Fight</title>
 <link rel="stylesheet" href="style.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/mqtt/5.17.0/mqtt.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mqtt/5.10.1/mqtt.min.js"></script>
 </head>
 <body>
 
 <div class="game-wrapper">
-  <!-- HUD — полностью скрыт в главном меню (display: none) -->
+  <!-- HUD — полностью скрыт в главном меню -->
   <div class="hud hidden" id="hud">
     <div class="fighter-hud p1">
       <div class="hud-header">
@@ -122,29 +122,29 @@
             </div>
           </div>
 
-          <!-- Лобби комнаты с выбором команды -->
           <div id="arena-lobby-view" class="lobby-box" style="display: none;">
             <div class="lobby-header">
-              <span>Комната: <strong id="lobby-room-title" style="color:#38bdf8;">-</strong></span>
-              <span id="lobby-role-badge" style="color:#facc15;font-weight:800;">ХОСТ</span>
+              <span>Комната: <strong id="lobby-room-title" style="color: #38bdf8;">-</strong></span>
+              <span id="lobby-role-badge" style="color: #facc15; font-weight: 800;">В КОМНАТЕ</span>
             </div>
             <div class="team-cols">
               <div class="team-col blue">
                 <div class="team-title p1-color">Команда Синих</div>
-                <div class="team-list" id="blue-team-list"></div>
+                <div id="blue-team-list" class="team-list"></div>
               </div>
               <div class="team-col red">
                 <div class="team-title bot-color">Команда Красных</div>
-                <div class="team-list" id="red-team-list"></div>
+                <div id="red-team-list" class="team-list"></div>
               </div>
             </div>
             <div class="btn-row">
               <button class="btn btn-sm" id="pick-blue-btn">За Синих</button>
               <button class="btn btn-red btn-sm" id="pick-red-btn">За Красных</button>
-              <button class="btn btn-green btn-sm" id="lobby-start-btn">Начать бой!</button>
+              <button class="btn btn-green btn-sm" id="lobby-start-btn">В БОЙ!</button>
               <button class="btn btn-secondary btn-sm" id="lobby-leave-btn">Выйти</button>
             </div>
           </div>
+
           <div class="status-msg" id="arena-status"></div>
         </div>
 
@@ -190,22 +190,6 @@
     <span><kbd>V</kbd> (<kbd>М</kbd>) / <kbd>M</kbd> Шар</span>
     <span><kbd>F</kbd> (<kbd>А</kbd>) Щит</span>
     <span><kbd>Shift</kbd> Рывок</span>
-  </div>
-
-  <!-- Сенсорное управление -->
-  <div class="touch-controls">
-    <div class="touch-group">
-      <button class="t-btn" data-key="ArrowLeft">◀</button>
-      <button class="t-btn" data-key="ArrowRight">▶</button>
-      <button class="t-btn" data-key="ArrowUp">▲</button>
-      <button class="t-btn" data-key="KeyS">▼</button>
-    </div>
-    <div class="touch-group">
-      <button class="t-btn" data-key="ShiftLeft">DASH</button>
-      <button class="t-btn" data-key="KeyF">ЩИТ</button>
-      <button class="t-btn" data-key="KeyC">С</button>
-      <button class="t-btn" data-key="KeyV">М</button>
-    </div>
   </div>
 </div>
 

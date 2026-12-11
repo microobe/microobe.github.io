@@ -17,12 +17,9 @@
   const MAX_CHARGE_FRAMES = 50;       // Время полной зарядки шара (~0.8 сек)
   const SHIELD_BREAK_COOLDOWN = 420;  // 7 секунд перезарядки при поломке щита (60 FPS * 7)
 
-  // Облачные MQTT-брокеры поверх защищённого WebSocket (работают без сервера и VPN)
-  const MQTT_BROKERS = [
-    'wss://broker.emqx.io:8084/mqtt',
-    'wss://test.mosquitto.org:8081/mqtt'
-  ];
-  const TOPIC_PREFIX = 'scf-super-combo-fight/rooms/';
+  // Единый облачный MQTT-брокер поверх защищённого WebSocket (без сервера и VPN)
+  const MQTT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+  const TOPIC_PREFIX = 'scf-super-combo-fight/v4/rooms/';
 
   // --- Встроенный звуковой синтезатор (Web Audio API — без внешних файлов) ---
   const SFX = (() => {
@@ -192,16 +189,15 @@
   let survivalBest = parseInt(localStorage.getItem('scf_survival_best') || '0', 10) || 0;
   let practiceTotalDamage = 0;
 
-  // --- Состояние Свободного Мультиплеера (MQTT WebSocket, Drop-in / Drop-out) ---
+  // --- Состояние Распределённого Мультиплеера (каждый игрок владеет своим бойцом) ---
   let mqttClient = null;
-  let isHost = false;
-  let lobbyPlayers = {};  // clientId -> { id, nick, team, inBattle, isHost, lastSeen }
-  let myClientId = 'local-' + Math.random().toString(36).slice(2, 10);
+  let lobbyPlayers = {};  // clientId -> { id, nick, team, inBattle, lastSeen }
+  let myClientId = 'p_' + Math.random().toString(36).slice(2, 10);
   let currentRoomName = '';
-  let remoteInputs = {};  // clientId -> input object
   let heartbeatInterval = null;
   let connectTimeout = null;
-  let lastHostSnapAt = 0; // Время последнего пакета от хоста арены
+  let projSeq = 0;
+  let processedHitIds = new Set();
 
   // Защита от XSS и мусорных символов в нике и названии комнаты
   function sanitizeNick(raw) {
@@ -266,13 +262,10 @@
 
   const keys = {};
   const charKeys = {};
-  const touchKeys = {};
 
   function resetAllInputs() {
     for (const k in keys) keys[k] = false;
     for (const k in charKeys) charKeys[k] = false;
-    for (const k in touchKeys) touchKeys[k] = false;
-    document.querySelectorAll('.t-btn').forEach(b => b.classList.remove('pressed'));
   }
 
   window.addEventListener('keydown', (e) => {
@@ -294,82 +287,16 @@
     if (document.hidden) resetAllInputs();
   });
 
-  // Мультитач-обработка экранных кнопок для телефона и планшета
-  const activeTouches = new Map();
-
-  function syncTouchState() {
-    for (const k in touchKeys) touchKeys[k] = false;
-    document.querySelectorAll('.t-btn').forEach(btn => {
-      const code = btn.dataset.key;
-      const isActive = Array.from(activeTouches.values()).includes(code);
-      touchKeys[code] = isActive;
-      btn.classList.toggle('pressed', isActive);
-    });
-  }
-
-  document.querySelectorAll('.t-btn').forEach(btn => {
-    const code = btn.dataset.key;
-
-    btn.addEventListener('touchstart', (e) => {
-      e.preventDefault();
-      SFX.unlock();
-      for (const touch of e.changedTouches) {
-        activeTouches.set(touch.identifier, code);
-      }
-      syncTouchState();
-    }, { passive: false });
-
-    btn.addEventListener('touchmove', (e) => {
-      e.preventDefault();
-      for (const touch of e.changedTouches) {
-        const el = document.elementFromPoint(touch.clientX, touch.clientY);
-        const targetBtn = el ? el.closest('.t-btn') : null;
-        if (targetBtn && targetBtn.dataset.key) {
-          activeTouches.set(touch.identifier, targetBtn.dataset.key);
-        } else {
-          activeTouches.delete(touch.identifier);
-        }
-      }
-      syncTouchState();
-    }, { passive: false });
-
-    const endTouch = (e) => {
-      e.preventDefault();
-      for (const touch of e.changedTouches) {
-        activeTouches.delete(touch.identifier);
-      }
-      syncTouchState();
-    };
-
-    btn.addEventListener('touchend', endTouch, { passive: false });
-    btn.addEventListener('touchcancel', endTouch, { passive: false });
-
-    btn.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      SFX.unlock();
-      touchKeys[code] = true;
-      btn.classList.add('pressed');
-    });
-    btn.addEventListener('mouseup', () => {
-      touchKeys[code] = false;
-      btn.classList.remove('pressed');
-    });
-    btn.addEventListener('mouseleave', () => {
-      touchKeys[code] = false;
-      btn.classList.remove('pressed');
-    });
-  });
-
   function readLocalInput() {
     return {
-      left: !!(keys['KeyA'] || keys['ArrowLeft'] || charKeys['a'] || charKeys['ф'] || touchKeys['ArrowLeft']),
-      right: !!(keys['KeyD'] || keys['ArrowRight'] || charKeys['d'] || charKeys['в'] || touchKeys['ArrowRight']),
-      jump: !!(keys['KeyW'] || keys['ArrowUp'] || keys['Space'] || charKeys['w'] || charKeys['ц'] || touchKeys['ArrowUp']),
-      down: !!(keys['KeyS'] || keys['ArrowDown'] || charKeys['s'] || charKeys['ы'] || touchKeys['KeyS']),
-      atk: !!(keys['KeyC'] || keys['c'] || charKeys['с'] || touchKeys['KeyC']),
-      shoot: !!(keys['KeyV'] || keys['KeyM'] || charKeys['м'] || charKeys['v'] || charKeys['m'] || charKeys['ь'] || touchKeys['KeyV']),
-      shield: !!(keys['KeyF'] || keys['f'] || charKeys['а'] || touchKeys['KeyF']),
-      dash: !!(keys['ShiftLeft'] || keys['ShiftRight'] || keys['Shift'] || touchKeys['ShiftLeft'])
+      left: !!(keys['KeyA'] || keys['ArrowLeft'] || charKeys['a'] || charKeys['ф']),
+      right: !!(keys['KeyD'] || keys['ArrowRight'] || charKeys['d'] || charKeys['в']),
+      jump: !!(keys['KeyW'] || keys['ArrowUp'] || keys['Space'] || charKeys['w'] || charKeys['ц']),
+      down: !!(keys['KeyS'] || keys['ArrowDown'] || charKeys['s'] || charKeys['ы']),
+      atk: !!(keys['KeyC'] || keys['c'] || charKeys['с']),
+      shoot: !!(keys['KeyV'] || keys['KeyM'] || charKeys['м'] || charKeys['v'] || charKeys['m'] || charKeys['ь']),
+      shield: !!(keys['KeyF'] || keys['f'] || charKeys['а']),
+      dash: !!(keys['ShiftLeft'] || keys['ShiftRight'] || keys['Shift'])
     };
   }
 
@@ -631,7 +558,7 @@
   }
 
   class Fighter {
-    constructor({ id, name, team, x, y, facing, isBot = false }) {
+    constructor({ id, name, team, x, y, facing, isBot = false, isRemote = false }) {
       this.id = id;
       this.name = name;
       this.team = team; // 'blue' | 'red'
@@ -640,6 +567,10 @@
       this.w = 42;
       this.h = 68;
       this.isBot = isBot;
+      this.isRemote = isRemote;
+      this.lastSyncAt = Date.now();
+      this.targetX = x;
+      this.targetY = y;
       this.applyTeamTheme(team);
       this.reset(facing);
     }
@@ -662,6 +593,8 @@
     reset(facing) {
       this.x = this.spawnX;
       this.y = this.spawnY;
+      this.targetX = this.spawnX;
+      this.targetY = this.spawnY;
       this.vx = 0;
       this.vy = 0;
       this.facing = facing;
@@ -706,7 +639,7 @@
       return (100 + this.bonusPct) / 100;
     }
 
-    breakShield() {
+    breakShield(fromRemote = false) {
       this.isShielding = false;
       this.shieldBrokenTimer = SHIELD_BREAK_COOLDOWN;
       this.hitstun = 34;
@@ -721,6 +654,10 @@
       spawnText(cx, this.y - 16, 'ЩИТ СЛОМАН! (7с)', '#fb7185', 18);
       triggerShake(10, 12);
       SFX.shieldBreak();
+
+      if (!fromRemote && gameMode === 'arena' && this.id === myClientId) {
+        sendArenaStateNow();
+      }
     }
 
     startNormalAttack() {
@@ -818,8 +755,10 @@
 
       const spawnX = this.facing === 1 ? this.x + this.w + 8 : this.x - 8;
       const spawnY = this.y + this.h * 0.45;
+      const projId = `${this.id}_p_${++projSeq}`;
 
-      projectiles.push({
+      const proj = {
+        id: projId,
         ownerId: this.id,
         team: this.team,
         x: spawnX,
@@ -831,7 +770,13 @@
         isCharged,
         color: isCharged ? '#facc15' : this.color,
         life: 95
-      });
+      };
+
+      projectiles.push(proj);
+
+      if (gameMode === 'arena' && this.id === myClientId) {
+        publishRoomMsg('events', { type: 'spawn_proj', proj });
+      }
 
       this.vx -= this.facing * (isCharged ? 3.2 : 1.2);
       if (isCharged) triggerShake(5, 6);
@@ -1033,6 +978,27 @@
     }
 
     update(allFighters) {
+      // Удалённый игрок в Арене плавно интерполируется по своим приходящим координатам
+      if (this.isRemote) {
+        const dx = this.targetX - this.x;
+        const dy = this.targetY - this.y;
+        if (Math.hypot(dx, dy) > 140) {
+          this.x = this.targetX;
+          this.y = this.targetY;
+        } else {
+          this.x += dx * 0.38;
+          this.y += dy * 0.38;
+        }
+        if (this.hitstun > 0) this.hitstun--;
+        if (this.shieldBrokenTimer > 0) this.shieldBrokenTimer--;
+        if (this.attack) {
+          this.attack.timer++;
+          const totalFrames = this.attack.startup + this.attack.active + this.attack.recovery;
+          if (this.attack.timer >= totalFrames) this.attack = null;
+        }
+        return;
+      }
+
       if (this.hp <= 0 && gameMode === 'arena') return;
 
       if (this.comboTimer > 0) {
@@ -1061,8 +1027,6 @@
         this.updateBot(enemies);
       } else if (this.id === myClientId) {
         this.applyInput(readLocalInput());
-      } else if (remoteInputs[this.id]) {
-        this.applyInput(remoteInputs[this.id]);
       }
 
       if (this.dashTimer > 0) {
@@ -1112,7 +1076,10 @@
             });
 
             if (opp.isShielding) {
-              opp.breakShield();
+              if (opp.isRemote) {
+                publishRoomMsg('events', { type: 'break_shield', hitId: `${myClientId}_${Date.now()}_${Math.random()}`, targetId: opp.id });
+              }
+              opp.breakShield(opp.isRemote);
             } else {
               SFX.downSlamHit(heightRatio);
               this.applyHitToTarget(opp, {
@@ -1175,7 +1142,10 @@
             if (rectsOverlap(hitbox, opp)) {
               this.attack.hasHit = true;
               if (opp.isShielding) {
-                opp.breakShield();
+                if (opp.isRemote) {
+                  publishRoomMsg('events', { type: 'break_shield', hitId: `${myClientId}_${Date.now()}_${Math.random()}`, targetId: opp.id });
+                }
+                opp.breakShield(opp.isRemote);
               } else {
                 this.applyHitToTarget(opp, {
                   baseDmg: this.attack.baseDmg,
@@ -1220,26 +1190,42 @@
         SFX.hit(finalDamage >= 34);
       }
 
-      if (gameMode !== 'practice') {
+      if (gameMode === 'practice') {
+        if (this.id === myClientId) practiceTotalDamage += finalDamage;
+      } else if (!target.isRemote) {
         target.hp = Math.max(0, target.hp - finalDamage);
-      } else if (this.id === myClientId) {
-        practiceTotalDamage += finalDamage;
       }
 
       const prevTargetBonus = target.bonusPct;
-      target.bonusPct = Math.max(0, target.bonusPct - PCT_LOSS_ON_HIT);
-      target.comboCount = 0;
-      target.comboTimer = 0;
-      target.attack = null;
-      target.isCharging = false;
-      target.chargeFrames = 0;
-      target.downDashing = false;
-      target.isShielding = false;
+      if (!target.isRemote) {
+        target.bonusPct = Math.max(0, target.bonusPct - PCT_LOSS_ON_HIT);
+        target.comboCount = 0;
+        target.comboTimer = 0;
+        target.attack = null;
+        target.isCharging = false;
+        target.chargeFrames = 0;
+        target.downDashing = false;
+        target.isShielding = false;
 
-      target.vx = dir * knockbackPower;
-      target.vy = Math.min(-1.2, liftY * (0.85 + (multiplier - 1) * 0.45));
-      target.grounded = false;
-      target.hitstun = Math.min(28, 9 + Math.floor(multiplier * 4));
+        target.vx = dir * knockbackPower;
+        target.vy = Math.min(-1.2, liftY * (0.85 + (multiplier - 1) * 0.45));
+        target.grounded = false;
+        target.hitstun = Math.min(28, 9 + Math.floor(multiplier * 4));
+      } else if (gameMode === 'arena' && this.id === myClientId) {
+        // Отправляем точное событие попадания владельцу цели
+        publishRoomMsg('events', {
+          type: 'hit_target',
+          hitId: `${myClientId}_${Date.now()}_${Math.random()}`,
+          attackerId: myClientId,
+          targetId: target.id,
+          damage: finalDamage,
+          kbX: dir * knockbackPower,
+          kbY: Math.min(-1.2, liftY * (0.85 + (multiplier - 1) * 0.45)),
+          hitstun: Math.min(28, 9 + Math.floor(multiplier * 4)),
+          hitColor,
+          label
+        });
+      }
 
       const hitX = target.x + target.w / 2;
       const hitY = target.y + target.h / 2;
@@ -1248,15 +1234,16 @@
       const dmgText = label ? `${label} -${finalDamage} (+${this.bonusPct}%)` : `-${finalDamage} (+${this.bonusPct}%)`;
       spawnText(hitX, target.y - 12, dmgText, '#facc15', 16);
 
-      if (prevTargetBonus > target.bonusPct) {
+      if (!target.isRemote && prevTargetBonus > target.bonusPct) {
         spawnText(hitX, target.y + 12, `-${prevTargetBonus - target.bonusPct}% бонуса`, '#fb7185', 13);
       }
       triggerShake(Math.min(13, 2.5 + knockbackPower * 0.45), 8);
 
-      if (gameMode !== 'practice' && target.hp <= 0) {
+      if (gameMode !== 'practice' && !target.isRemote && target.hp <= 0) {
         if (gameMode === 'survival' && target.isBot) {
           handleSurvivalBotKilled(target);
         } else if (gameMode === 'arena') {
+          sendArenaStateNow();
           checkArenaVictory();
         } else {
           endGame(this.isBot ? 'БОТ ПОБЕДИЛ!' : 'ТЫ ПОБЕДИЛ!');
@@ -1678,7 +1665,7 @@
     });
   });
 
-  // --- Логика Свободного Лобби Арены (MQTT over WSS — каждый заходит когда хочет) ---
+  // --- Логика Распределённой Арены (единый сервер EMQX, каждый игрок управляет собой) ---
   function setArenaStatus(msg, isErr = false) {
     arenaStatus.textContent = msg;
     arenaStatus.style.color = isErr ? '#fb7185' : '#facc15';
@@ -1689,13 +1676,9 @@
     document.getElementById('join-room-btn').disabled = disabled;
   }
 
-  function getRoomTopic(channel) {
-    return `${TOPIC_PREFIX}${currentRoomName}/${channel}`;
-  }
-
-  function publishMsg(channel, payload, retain = false) {
-    if (!mqttClient || !mqttClient.connected) return;
-    mqttClient.publish(getRoomTopic(channel), JSON.stringify(payload), { qos: 0, retain });
+  function publishRoomMsg(channel, payload, retain = false) {
+    if (!mqttClient || !mqttClient.connected || !currentRoomName) return;
+    mqttClient.publish(`${TOPIC_PREFIX}${currentRoomName}/${channel}`, JSON.stringify(payload), { qos: 0, retain });
   }
 
   function renderLobby() {
@@ -1710,10 +1693,7 @@
 
       const badgeSpan = document.createElement('span');
       badgeSpan.style.color = p.inBattle ? '#34d399' : '#facc15';
-      const tags = [];
-      if (p.inBattle) tags.push('⚔ В БОЮ');
-      if (p.isHost) tags.push('★');
-      badgeSpan.textContent = tags.join(' ');
+      badgeSpan.textContent = p.inBattle ? '⚔ В БОЮ' : 'В ЛОББИ';
 
       chip.appendChild(nameSpan);
       chip.appendChild(badgeSpan);
@@ -1723,7 +1703,7 @@
     });
   }
 
-  // Каждый игрок транслирует своё присутствие в собственный топик /presence/{id}
+  // Публикуем свой статус в комнате (retained, чтобы новички сразу видели нас)
   function publishMyPresence() {
     if (!mqttClient || !mqttClient.connected || !currentRoomName) return;
     const me = lobbyPlayers[myClientId];
@@ -1735,42 +1715,70 @@
         id: myClientId,
         nick: me.nick,
         team: me.team,
-        inBattle: !!me.inBattle,
-        isHost: !!isHost,
-        ts: Date.now()
+        inBattle: !!me.inBattle
       }),
       { qos: 0, retain: true }
     );
   }
 
-  // Спавн бойца прямо на живую арену (если игрок вошёл посреди катки)
-  function spawnFighterInArena(playerInfo) {
-    if (fighters.some(f => f.id === playerInfo.id)) return;
-    const isBlue = playerInfo.team === 'blue';
-    const sameTeamCount = fighters.filter(f => f.team === playerInfo.team).length;
-    const x = isBlue
-      ? Math.min(420, 220 + sameTeamCount * 42)
-      : Math.max(500, 700 - sameTeamCount * 42);
+  // Мгновенная отправка состояния нашего бойца в сеть
+  function sendArenaStateNow() {
+    if (gameMode !== 'arena' || !mqttClient || !mqttClient.connected || !currentRoomName) return;
+    const myF = fighters.find(f => f.id === myClientId);
+    if (!myF) return;
 
-    const newF = new Fighter({
-      id: playerInfo.id,
-      name: sanitizeNick(playerInfo.nick),
-      team: playerInfo.team,
-      x,
-      y: 120,
-      facing: isBlue ? 1 : -1,
-      isBot: false
-    });
-    fighters.push(newF);
-    spawnText(x + newF.w / 2, 110, `${newF.name} ВОШЁЛ В БОЙ!`, newF.color, 16);
-    spawnParticles(x + newF.w / 2, 150, newF.color, 16);
+    mqttClient.publish(
+      `${TOPIC_PREFIX}${currentRoomName}/state/${myClientId}`,
+      JSON.stringify({
+        id: myF.id,
+        name: myF.name,
+        team: myF.team,
+        x: Math.round(myF.x * 10) / 10,
+        y: Math.round(myF.y * 10) / 10,
+        vx: Math.round(myF.vx * 10) / 10,
+        vy: Math.round(myF.vy * 10) / 10,
+        facing: myF.facing,
+        hp: myF.hp,
+        bonusPct: myF.bonusPct,
+        comboCount: myF.comboCount,
+        isShielding: myF.isShielding,
+        shieldBrokenTimer: myF.shieldBrokenTimer,
+        isCharging: myF.isCharging,
+        chargeFrames: myF.chargeFrames,
+        downDashing: myF.downDashing,
+        hitstun: myF.hitstun,
+        attack: myF.attack
+      }),
+      { qos: 0, retain: false }
+    );
+  }
+
+  function ensureRemoteFighter(info) {
+    if (info.id === myClientId) return null;
+    let f = fighters.find(item => item.id === info.id);
+    if (!f) {
+      const isBlue = info.team === 'blue';
+      f = new Fighter({
+        id: info.id,
+        name: sanitizeNick(info.nick || info.name || 'Боец'),
+        team: isBlue ? 'blue' : 'red',
+        x: info.x ?? (isBlue ? 260 : 660),
+        y: info.y ?? 200,
+        facing: info.facing ?? (isBlue ? 1 : -1),
+        isBot: false,
+        isRemote: true
+      });
+      fighters.push(f);
+    } else if (info.team && f.team !== info.team) {
+      f.applyTeamTheme(info.team);
+    }
+    f.lastSyncAt = Date.now();
+    return f;
   }
 
   function removeFighterFromArena(playerId) {
     const idx = fighters.findIndex(f => f.id === playerId);
-    if (idx !== -1) {
-      fighters.splice(idx, 1);
-    }
+    if (idx !== -1) fighters.splice(idx, 1);
   }
 
   function cleanupNetwork() {
@@ -1786,16 +1794,14 @@
       try {
         if (currentRoomName) {
           mqttClient.publish(`${TOPIC_PREFIX}${currentRoomName}/presence/${myClientId}`, '', { qos: 0, retain: true });
-          publishMsg('events', { type: 'leave', id: myClientId }, false);
+          publishRoomMsg('events', { type: 'leave', id: myClientId }, false);
         }
         mqttClient.end(true);
       } catch (e) {}
       mqttClient = null;
     }
     lobbyPlayers = {};
-    remoteInputs = {};
-    isHost = false;
-    lastHostSnapAt = 0;
+    processedHitIds.clear();
     setArenaButtonsDisabled(false);
     arenaLobbyView.style.display = 'none';
     arenaConnectView.style.display = 'flex';
@@ -1804,40 +1810,34 @@
   window.addEventListener('beforeunload', () => {
     if (mqttClient && mqttClient.connected && currentRoomName) {
       mqttClient.publish(`${TOPIC_PREFIX}${currentRoomName}/presence/${myClientId}`, '', { qos: 0, retain: true });
-      publishMsg('events', { type: 'leave', id: myClientId }, false);
+      publishRoomMsg('events', { type: 'leave', id: myClientId }, false);
     }
   });
 
-  function enterRoomLobby(room, nick, becomeHost) {
-    isHost = becomeHost;
+  function enterRoomLobby(room, nick) {
     currentRoomName = room;
 
     const blueCnt = Object.values(lobbyPlayers).filter(p => p.team === 'blue').length;
     const redCnt = Object.values(lobbyPlayers).filter(p => p.team === 'red').length;
-    const defaultTeam = becomeHost ? 'blue' : (blueCnt <= redCnt ? 'blue' : 'red');
+    const defaultTeam = blueCnt <= redCnt ? 'blue' : 'red';
 
     lobbyPlayers[myClientId] = {
       id: myClientId,
       nick,
       team: defaultTeam,
       inBattle: false,
-      isHost: becomeHost,
       lastSeen: Date.now()
     };
 
     document.getElementById('lobby-room-title').textContent = room;
-    document.getElementById('lobby-role-badge').textContent = becomeHost ? 'ТЫ ХОСТ' : 'В КОМНАТЕ';
-
-    // Кнопка «В БОЙ!» доступна ВСЕМ игрокам в комнате в любой момент
-    const startArenaBtn = document.getElementById('lobby-start-btn');
-    startArenaBtn.style.display = 'inline-block';
-    startArenaBtn.textContent = 'В БОЙ!';
+    document.getElementById('lobby-role-badge').textContent = 'ОНЛАЙН';
 
     arenaConnectView.style.display = 'none';
     arenaLobbyView.style.display = 'flex';
-    setArenaStatus('Выбери команду и жми «В БОЙ!» (можно заходить даже посреди катки)');
+    setArenaStatus('Выбери команду и жми «В БОЙ!» — можно входить в любой момент');
     renderLobby();
     publishMyPresence();
+    publishRoomMsg('events', { type: 'ping', id: myClientId }, false);
 
     heartbeatInterval = setInterval(() => {
       if (!mqttClient || !mqttClient.connected) return;
@@ -1846,32 +1846,20 @@
       const now = Date.now();
       let changed = false;
 
-      // Удаляем вылетевших игроков (не подавали сигнал больше 8 секунд)
+      // Очищаем тех, кто закрыл вкладку и не подаёт сигнал больше 8 секунд
       Object.keys(lobbyPlayers).forEach(pid => {
         if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 8500) {
           delete lobbyPlayers[pid];
-          delete remoteInputs[pid];
           removeFighterFromArena(pid);
           changed = true;
         }
       });
 
-      // Если хост закрыл вкладку и ушёл — любой активный игрок автоматически берёт роль хоста физики
-      const activeHostExists = Object.values(lobbyPlayers).some(p => p.isHost);
-      if (!isHost && !activeHostExists) {
-        const sortedIds = Object.keys(lobbyPlayers).sort();
-        if (sortedIds[0] === myClientId) {
-          isHost = true;
-          lobbyPlayers[myClientId].isHost = true;
-          document.getElementById('lobby-role-badge').textContent = 'ТЫ ХОСТ';
-          publishMyPresence();
-
-          // Пересобираем бойцов из тех, кто сейчас в бою
-          Object.values(lobbyPlayers).forEach(p => {
-            if (p.inBattle && !fighters.some(f => f.id === p.id)) {
-              spawnFighterInArena(p);
-            }
-          });
+      // Удаляем с арены призраков, от которых давно не было координат
+      for (let i = fighters.length - 1; i >= 0; i--) {
+        const f = fighters[i];
+        if (f.isRemote && now - f.lastSyncAt > 4500) {
+          fighters.splice(i, 1);
         }
       }
 
@@ -1881,9 +1869,9 @@
     }, 1500);
   }
 
-  function connectToArena(modeAction, attemptIdx = 0) {
+  function connectToArena(modeAction) {
     if (typeof mqtt === 'undefined') {
-      setArenaStatus('Не загрузилась библиотека MQTT.js (проверь интернет).', true);
+      setArenaStatus('Библиотека сети не загрузилась. Проверь интернет и обнови страницу.', true);
       return;
     }
 
@@ -1899,14 +1887,12 @@
     cleanupNetwork();
     currentRoomName = room;
     setArenaButtonsDisabled(true);
+    setArenaStatus('Подключение к серверу комнат...');
 
-    const brokerUrl = MQTT_BROKERS[attemptIdx];
-    setArenaStatus(attemptIdx === 0 ? 'Подключение к серверу комнат...' : 'Переключение на резервный сервер...');
-
-    mqttClient = mqtt.connect(brokerUrl, {
+    mqttClient = mqtt.connect(MQTT_BROKER_URL, {
       clientId: 'scf_' + myClientId + '_' + Math.floor(Math.random() * 10000),
       clean: true,
-      connectTimeout: 4500,
+      connectTimeout: 5500,
       reconnectPeriod: 0,
       will: {
         topic: `${TOPIC_PREFIX}${room}/presence/${myClientId}`,
@@ -1920,15 +1906,11 @@
     const handleFailure = () => {
       if (resolved) return;
       resolved = true;
-      if (attemptIdx + 1 < MQTT_BROKERS.length) {
-        connectToArena(modeAction, attemptIdx + 1);
-      } else {
-        cleanupNetwork();
-        setArenaStatus('Не удалось подключиться к облаку. Проверь интернет и попробуй снова.', true);
-      }
+      cleanupNetwork();
+      setArenaStatus('Не удалось подключиться к облаку. Проверь интернет и попробуй снова.', true);
     };
 
-    connectTimeout = setTimeout(handleFailure, 5000);
+    connectTimeout = setTimeout(handleFailure, 6000);
 
     mqttClient.on('connect', () => {
       mqttClient.subscribe(`${TOPIC_PREFIX}${room}/#`, (err) => {
@@ -1938,8 +1920,9 @@
         }
 
         setArenaStatus(modeAction === 'create' ? 'Проверка названия комнаты...' : 'Поиск комнаты «' + room + '»...');
-        publishMsg('events', { type: 'discover', id: myClientId });
+        publishRoomMsg('events', { type: 'ping', id: myClientId }, false);
 
+        // Ждём 1.1 сек, чтобы получить retained-список игроков и живые ответы от тех, кто уже внутри
         setTimeout(() => {
           if (resolved) return;
           resolved = true;
@@ -1947,38 +1930,36 @@
           connectTimeout = null;
           setArenaButtonsDisabled(false);
 
-          const activePlayers = Object.values(lobbyPlayers);
-          const roomExists = activePlayers.length > 0;
-          const hasHost = activePlayers.some(p => p.isHost);
+          const roomExists = Object.keys(lobbyPlayers).length > 0;
 
           if (modeAction === 'create') {
             if (roomExists) {
               cleanupNetwork();
               setArenaStatus('Комната «' + room + '» уже существует! Нажми «Войти в комнату».', true);
             } else {
-              enterRoomLobby(room, nick, true);
+              enterRoomLobby(room, nick);
             }
           } else {
             if (roomExists) {
-              enterRoomLobby(room, nick, !hasHost);
+              enterRoomLobby(room, nick);
             } else {
               cleanupNetwork();
               setArenaStatus('Комната «' + room + '» не найдена! Проверь название или нажми «Создать комнату».', true);
             }
           }
-        }, 1100);
+        }, 1150);
       });
     });
 
     mqttClient.on('message', (topic, message) => {
       const raw = message.toString();
+
+      // Пустое retained-сообщение означает, что игрок вышел
       if (!raw) {
-        // Пустое retained-сообщение означает, что игрок вышел
         const parts = topic.split('/');
         const leftId = parts[parts.length - 1];
         if (leftId && lobbyPlayers[leftId]) {
           delete lobbyPlayers[leftId];
-          delete remoteInputs[leftId];
           removeFighterFromArena(leftId);
           if (arenaLobbyView.style.display === 'flex') renderLobby();
         }
@@ -1994,15 +1975,11 @@
 
       if (topic.includes('/presence/')) {
         if (data.id && data.id !== myClientId) {
-          // Игнорируем зависшие старые пакеты старше 25 секунд
-          if (data.ts && Math.abs(Date.now() - data.ts) > 25000) return;
-
           lobbyPlayers[data.id] = {
             id: data.id,
             nick: sanitizeNick(data.nick),
             team: data.team === 'red' ? 'red' : 'blue',
             inBattle: !!data.inBattle,
-            isHost: !!data.isHost,
             lastSeen: Date.now()
           };
 
@@ -2010,41 +1987,100 @@
             renderLobby();
           }
 
-          // Если мы хост — синхронизируем бойца на арене по его статусу inBattle
-          if (isHost) {
+          if (gameMode === 'arena' && gameState === 'playing') {
             if (data.inBattle) {
-              const existing = fighters.find(f => f.id === data.id);
-              if (!existing) {
-                spawnFighterInArena(lobbyPlayers[data.id]);
-              } else if (existing.team !== lobbyPlayers[data.id].team) {
-                existing.applyTeamTheme(lobbyPlayers[data.id].team);
-              }
+              ensureRemoteFighter(lobbyPlayers[data.id]);
             } else {
               removeFighterFromArena(data.id);
             }
           }
         }
+      } else if (topic.includes('/state/')) {
+        if (data.id && data.id !== myClientId) {
+          if (lobbyPlayers[data.id]) {
+            lobbyPlayers[data.id].lastSeen = Date.now();
+            lobbyPlayers[data.id].inBattle = true;
+            lobbyPlayers[data.id].team = data.team === 'red' ? 'red' : 'blue';
+          }
+
+          if (gameMode === 'arena' && gameState === 'playing') {
+            const rf = ensureRemoteFighter(data);
+            if (rf) {
+              rf.targetX = data.x;
+              rf.targetY = data.y;
+              rf.vx = data.vx;
+              rf.vy = data.vy;
+              rf.facing = data.facing;
+              rf.hp = data.hp;
+              rf.bonusPct = data.bonusPct;
+              rf.comboCount = data.comboCount;
+              rf.isShielding = data.isShielding;
+              rf.shieldBrokenTimer = data.shieldBrokenTimer;
+              rf.isCharging = data.isCharging;
+              rf.chargeFrames = data.chargeFrames;
+              rf.downDashing = data.downDashing;
+              rf.hitstun = data.hitstun;
+              rf.attack = data.attack ? { ...data.attack } : null;
+            }
+          }
+        }
       } else if (topic.endsWith('/events')) {
-        if (data.type === 'discover') {
+        if (data.type === 'ping') {
           publishMyPresence();
+          if (gameMode === 'arena' && gameState === 'playing') sendArenaStateNow();
         } else if (data.type === 'leave' && data.id) {
           delete lobbyPlayers[data.id];
-          delete remoteInputs[data.id];
           removeFighterFromArena(data.id);
           if (arenaLobbyView.style.display === 'flex') renderLobby();
-        }
-      } else if (topic.endsWith('/inputs')) {
-        if (isHost && data.id && data.id !== myClientId && data.input) {
-          remoteInputs[data.id] = data.input;
-          if (lobbyPlayers[data.id]) lobbyPlayers[data.id].lastSeen = Date.now();
-        }
-      } else if (topic.endsWith('/game')) {
-        if (!isHost && gameMode === 'arena' && gameState === 'playing') {
-          if (data.type === 'state') {
-            lastHostSnapAt = Date.now();
-            applyArenaSnapshot(data);
-          } else if (data.type === 'arena_over') {
-            endGame(data.winnerText);
+        } else if (data.type === 'spawn_proj' && data.proj && data.proj.ownerId !== myClientId) {
+          if (gameMode === 'arena' && gameState === 'playing') {
+            if (!projectiles.some(p => p.id === data.proj.id)) {
+              projectiles.push({ ...data.proj });
+            }
+          }
+        } else if (data.type === 'hit_target' && data.targetId === myClientId) {
+          if (gameMode === 'arena' && gameState === 'playing' && !processedHitIds.has(data.hitId)) {
+            processedHitIds.add(data.hitId);
+            if (processedHitIds.size > 200) {
+              const firstKey = processedHitIds.values().next().value;
+              processedHitIds.delete(firstKey);
+            }
+
+            const myF = fighters.find(f => f.id === myClientId);
+            if (myF && myF.hp > 0) {
+              myF.hp = Math.max(0, myF.hp - (data.damage || 0));
+              myF.bonusPct = Math.max(0, myF.bonusPct - PCT_LOSS_ON_HIT);
+              myF.comboCount = 0;
+              myF.comboTimer = 0;
+              myF.attack = null;
+              myF.isCharging = false;
+              myF.chargeFrames = 0;
+              myF.downDashing = false;
+              myF.isShielding = false;
+
+              myF.vx = data.kbX || 0;
+              myF.vy = data.kbY || -3;
+              myF.grounded = false;
+              myF.hitstun = data.hitstun || 14;
+
+              const hx = myF.x + myF.w / 2;
+              const hy = myF.y + myF.h / 2;
+              spawnParticles(hx, hy, data.hitColor || '#fb7185', 16);
+              spawnText(hx, myF.y - 12, `-${data.damage}`, '#fb7185', 16);
+              triggerShake(8, 8);
+              SFX.hit((data.damage || 0) >= 34);
+              sendArenaStateNow();
+
+              if (myF.hp <= 0) {
+                checkArenaVictory();
+              }
+            }
+          }
+        } else if (data.type === 'break_shield' && data.targetId === myClientId) {
+          if (gameMode === 'arena' && gameState === 'playing' && !processedHitIds.has(data.hitId)) {
+            processedHitIds.add(data.hitId);
+            const myF = fighters.find(f => f.id === myClientId);
+            if (myF) myF.breakShield(false);
           }
         }
       }
@@ -2077,7 +2113,7 @@
     setArenaStatus('');
   });
 
-  // Свободный вход на арену по кнопке «В БОЙ!» для любого игрока в комнате
+  // Свободный вход в бой в любой момент для каждого игрока
   document.getElementById('lobby-start-btn').addEventListener('click', () => {
     const me = lobbyPlayers[myClientId];
     if (!me) return;
@@ -2086,76 +2122,45 @@
     renderLobby();
     publishMyPresence();
 
-    // Добавляем себя (и всех, кто уже в бою) на арену
-    Object.values(lobbyPlayers).forEach(p => {
-      if (p.inBattle && !fighters.some(f => f.id === p.id)) {
-        spawnFighterInArena(p);
-      }
+    const isBlue = me.team === 'blue';
+    const spawnX = isBlue ? 250 : 670;
+
+    const myFighter = new Fighter({
+      id: myClientId,
+      name: sanitizeNick(me.nick),
+      team: me.team,
+      x: spawnX,
+      y: 220,
+      facing: isBlue ? 1 : -1,
+      isBot: false,
+      isRemote: false
     });
 
-    // Если у нас уже был свой боец (например, после реванша) — воскрешаем его
-    const myFighter = fighters.find(f => f.id === myClientId);
-    if (myFighter) {
-      myFighter.applyTeamTheme(me.team);
-      myFighter.reset(me.team === 'blue' ? 1 : -1);
-    }
+    fighters = [myFighter];
+
+    // Подгружаем всех, кто уже в бою в этой комнате
+    Object.values(lobbyPlayers).forEach(p => {
+      if (p.id !== myClientId && p.inBattle) {
+        ensureRemoteFighter(p);
+      }
+    });
 
     startMatchUI('arena');
+    sendArenaStateNow();
+    publishRoomMsg('events', { type: 'ping', id: myClientId }, false);
   });
 
-  function applyArenaSnapshot(snap) {
-    // Синхронизируем список активных бойцов с тем, что прислал хост
-    const snapIds = new Set(snap.fighters.map(sf => sf.id));
-    fighters = fighters.filter(f => snapIds.has(f.id));
-
-    snap.fighters.forEach(sf => {
-      let f = fighters.find(item => item.id === sf.id);
-      if (!f) {
-        f = new Fighter({
-          id: sf.id,
-          name: sanitizeNick(sf.name || 'Боец'),
-          team: sf.team === 'red' ? 'red' : 'blue',
-          x: sf.x,
-          y: sf.y,
-          facing: sf.facing || 1,
-          isBot: false
-        });
-        fighters.push(f);
-      } else if (sf.team && f.team !== sf.team) {
-        f.applyTeamTheme(sf.team);
-      }
-
-      f.x = sf.x;
-      f.y = sf.y;
-      f.vx = sf.vx;
-      f.vy = sf.vy;
-      f.facing = sf.facing;
-      f.hp = sf.hp;
-      f.bonusPct = sf.bonusPct;
-      f.comboCount = sf.comboCount;
-      f.isShielding = sf.isShielding;
-      f.shieldBrokenTimer = sf.shieldBrokenTimer;
-      f.isCharging = sf.isCharging;
-      f.chargeFrames = sf.chargeFrames;
-      f.downDashing = sf.downDashing;
-      f.hitstun = sf.hitstun;
-      f.attack = sf.attack ? { ...sf.attack } : null;
-    });
-    projectiles = snap.projectiles || [];
-  }
-
   function checkArenaVictory() {
-    if (!isHost) return;
-    // Победа засчитывается только если на арене есть игроки обеих команд и одна из команд полностью выбита
+    if (gameMode !== 'arena' || gameState !== 'playing') return;
     const blueAll = fighters.filter(f => f.team === 'blue');
     const redAll = fighters.filter(f => f.team === 'red');
+    // Завершаем матч только если в бою участвовали обе команды и одна из них полностью выбита
     if (blueAll.length === 0 || redAll.length === 0) return;
 
     const blueAlive = blueAll.some(f => f.hp > 0);
     const redAlive = redAll.some(f => f.hp > 0);
     if (!blueAlive || !redAlive) {
       const winText = blueAlive ? 'ПОБЕДА СИНИХ!' : 'ПОБЕДА КРАСНЫХ!';
-      publishMsg('game', { type: 'arena_over', winnerText: winText });
       endGame(winText);
     }
   }
@@ -2265,14 +2270,13 @@
     slashEffects = [];
     resetAllInputs();
 
-    // Если мы были в онлайн-комнате, возвращаемся в её лобби (в статус «в лобби»), чтобы можно было сменить команду или снова войти в бой
     if (gameMode === 'arena' && lobbyPlayers[myClientId]) {
       lobbyPlayers[myClientId].inBattle = false;
-      removeFighterFromArena(myClientId);
       renderLobby();
       publishMyPresence();
     }
 
+    fighters = [];
     gameState = 'menu';
     hud.classList.add('hidden');
     overlay.classList.remove('visible');
@@ -2286,9 +2290,7 @@
 
   restartBtn.addEventListener('click', () => {
     if (gameMode === 'arena') {
-      // В Арене любой игрок может возродиться и продолжить бой
-      fighters.forEach(f => f.reset(f.team === 'blue' ? 1 : -1));
-      startMatchUI('arena');
+      document.getElementById('lobby-start-btn').click();
     } else {
       startSoloMatch(gameMode);
     }
@@ -2416,7 +2418,10 @@
 
           if (distToShield <= p.radius + 42) {
             if (p.isCharged) {
-              target.breakShield();
+              if (p.ownerId === myClientId && target.isRemote) {
+                publishRoomMsg('events', { type: 'break_shield', hitId: `${myClientId}_${Date.now()}_${Math.random()}`, targetId: target.id });
+              }
+              target.breakShield(target.isRemote);
               spawnParticles(p.x, p.y, '#facc15', 24);
             } else {
               spawnParticles(p.x, p.y, '#7dd3fc', 12);
@@ -2427,15 +2432,18 @@
             break;
           }
         } else if (circleRectOverlap(p, target)) {
-          const owner = fighters.find(f => f.id === p.ownerId) || fighters[0];
-          owner.applyHitToTarget(target, {
-            baseDmg: p.baseDmg,
-            baseKb: p.baseKb,
-            liftY: p.isCharged ? -4.8 : -2.2,
-            dir: Math.sign(p.vx),
-            hitColor: p.color,
-            label: p.isCharged ? 'МЕГА-ШАР!' : null
-          });
+          // В Арене урон от снаряда начисляет только владелец этого снаряда (чтобы не было двойного урона)
+          if (gameMode !== 'arena' || p.ownerId === myClientId) {
+            const owner = fighters.find(f => f.id === p.ownerId) || fighters[0];
+            owner.applyHitToTarget(target, {
+              baseDmg: p.baseDmg,
+              baseKb: p.baseKb,
+              liftY: p.isCharged ? -4.8 : -2.2,
+              dir: Math.sign(p.vx),
+              hitColor: p.color,
+              label: p.isCharged ? 'МЕГА-ШАР!' : null
+            });
+          }
           spawnParticles(p.x, p.y, p.color, p.isCharged ? 24 : 10);
           hitDone = true;
           break;
@@ -2470,57 +2478,16 @@
     animTick++;
 
     if (gameState === 'playing') {
-      if (gameMode === 'arena') {
-        if (isHost) {
-          fighters.forEach(f => f.update(fighters));
-          updateProjectiles();
+      fighters.forEach(f => f.update(fighters));
+      updateProjectiles();
 
-          if (animTick % 2 === 0 && mqttClient && mqttClient.connected) {
-            publishMsg('game', {
-              type: 'state',
-              fighters: fighters.map(f => ({
-                id: f.id,
-                name: f.name,
-                team: f.team,
-                x: Math.round(f.x * 10) / 10,
-                y: Math.round(f.y * 10) / 10,
-                vx: Math.round(f.vx * 10) / 10,
-                vy: Math.round(f.vy * 10) / 10,
-                facing: f.facing,
-                hp: f.hp,
-                bonusPct: f.bonusPct,
-                comboCount: f.comboCount,
-                isShielding: f.isShielding,
-                shieldBrokenTimer: f.shieldBrokenTimer,
-                isCharging: f.isCharging,
-                chargeFrames: f.chargeFrames,
-                downDashing: f.downDashing,
-                hitstun: f.hitstun,
-                attack: f.attack
-              })),
-              projectiles: projectiles.map(p => ({
-                x: Math.round(p.x),
-                y: Math.round(p.y),
-                vx: p.vx,
-                radius: p.radius,
-                isCharged: p.isCharged,
-                color: p.color
-              }))
-            });
-          }
-        } else {
-          // Если хост в лобби (ещё не зашёл на арену), гость сам симулирует бой у себя, пока хост не присоединится
-          const hostInBattle = Object.values(lobbyPlayers).some(p => p.isHost && p.inBattle);
-          if (!hostInBattle && Date.now() - lastHostSnapAt > 600) {
-            fighters.forEach(f => f.update(fighters));
-            updateProjectiles();
-          } else if (animTick % 2 === 0 && mqttClient && mqttClient.connected) {
-            publishMsg('inputs', { id: myClientId, input: readLocalInput() });
-          }
+      if (gameMode === 'arena') {
+        if (animTick % 3 === 0) {
+          sendArenaStateNow();
         }
-      } else {
-        fighters.forEach(f => f.update(fighters));
-        updateProjectiles();
+        if (animTick % 20 === 0) {
+          checkArenaVictory();
+        }
       }
     }
 
