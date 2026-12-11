@@ -795,7 +795,7 @@
       ) return;
 
       this.downDashing = true;
-      this.downDashStartY = this.y; // Запоминаем высоту старта падения
+      this.downDashStartY = this.y;
       this.downDashHit = false;
       this.downDashCooldown = 32;
       this.attack = null;
@@ -818,7 +818,6 @@
       const spawnX = this.facing === 1 ? this.x + this.w + 8 : this.x - 8;
       const spawnY = this.y + this.h * 0.45;
 
-      // Большой шар ослаблен (урон 48 вместо 75, отбрасывание 9.5 вместо 15.0, радиус 18)
       projectiles.push({
         ownerId: this.id,
         team: this.team,
@@ -1092,10 +1091,10 @@
             this.jumpsLeft = 1;
 
             const fallDistance = Math.max(0, this.y - this.downDashStartY);
-            const heightRatio = Math.min(1, fallDistance / 340); // до 340px падения = 100% высоты
-            const scaledBaseDmg = Math.round(52 + heightRatio * 48); // от 52 до 100 базового урона
+            const heightRatio = Math.min(1, fallDistance / 340);
+            const scaledBaseDmg = Math.round(52 + heightRatio * 48);
             const scaledBaseKb = 10.5 + heightRatio * 5.5;
-            const bonusPctGain = PCT_GAIN_PER_HIT + Math.round(heightRatio * 18); // от +12% до +30% за удар
+            const bonusPctGain = PCT_GAIN_PER_HIT + Math.round(heightRatio * 18);
 
             slashEffects.push({
               x: this.x + this.w / 2,
@@ -1780,7 +1779,7 @@
       const now = Date.now();
       let changed = false;
       Object.keys(lobbyPlayers).forEach(pid => {
-        if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 9000) {
+        if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 12000) {
           delete lobbyPlayers[pid];
           delete remoteInputs[pid];
           fighters = fighters.filter(f => f.id !== pid);
@@ -1790,16 +1789,29 @@
       if (changed) {
         broadcastLobby();
         if (gameState === 'playing' && gameMode === 'arena') checkArenaVictory();
-      } else if (gameState === 'menu') {
+      } else {
+        // Всегда рассылаем актуальный статус комнаты (даже во время боя)
         broadcastLobby();
       }
-    }, 2500);
+    }, 2000);
   }
 
   function setupGuestMode(room, nick, existingPlayers) {
     isHost = false;
     currentRoomName = room;
     lobbyPlayers = existingPlayers || {};
+
+    // Сразу показываем себя в списке, пока ждём подтверждения от хоста
+    if (!lobbyPlayers[myClientId]) {
+      const blueCnt = Object.values(lobbyPlayers).filter(p => p.team === 'blue').length;
+      const redCnt = Object.values(lobbyPlayers).filter(p => p.team === 'red').length;
+      lobbyPlayers[myClientId] = {
+        id: myClientId,
+        nick,
+        team: blueCnt <= redCnt ? 'blue' : 'red',
+        isHost: false
+      };
+    }
 
     document.getElementById('lobby-room-title').textContent = room;
     document.getElementById('lobby-role-badge').textContent = 'ИГРОК';
@@ -1814,9 +1826,13 @@
 
     heartbeatInterval = setInterval(() => {
       if (!isHost && mqttClient && mqttClient.connected) {
-        publishMsg('events', { type: 'ping', id: myClientId, nick });
+        if (!lobbyPlayers[myClientId]) {
+          publishMsg('events', { type: 'join', id: myClientId, nick });
+        } else {
+          publishMsg('events', { type: 'ping', id: myClientId, nick });
+        }
       }
-    }, 2500);
+    }, 1800);
   }
 
   function connectToArena(modeAction, attemptIdx = 0) {
@@ -1878,6 +1894,9 @@
 
         setArenaStatus(modeAction === 'create' ? 'Проверка названия комнаты...' : 'Поиск комнаты «' + room + '»...');
 
+        // Отправляем запрос на поиск активного хоста в комнате
+        publishMsg('events', { type: 'discover', id: myClientId });
+
         setTimeout(() => {
           if (resolved) return;
           resolved = true;
@@ -1917,7 +1936,8 @@
       if (topic.endsWith('/lobby')) {
         if (data.type === 'lobby_update' && data.players) {
           if (!isHost) {
-            const isFresh = !data.ts || (Date.now() - data.ts < 15000);
+            // Принимаем пакет, если он свежий или является прямым ответом на поиск
+            const isFresh = !data.ts || Math.abs(Date.now() - data.ts) < 60000;
             if (isFresh) {
               lobbyPlayers = data.players;
               if (arenaLobbyView.style.display === 'flex') {
@@ -1937,13 +1957,17 @@
         }
       } else if (topic.endsWith('/events')) {
         if (isHost) {
-          if (data.type === 'join' && data.id) {
+          if (data.type === 'discover') {
+            // Немедленно отвечаем на поиск, чтобы гость увидел актуальное лобби без задержки
+            broadcastLobby();
+          } else if (data.type === 'join' && data.id) {
             const blueCnt = Object.values(lobbyPlayers).filter(p => p.team === 'blue').length;
             const redCnt = Object.values(lobbyPlayers).filter(p => p.team === 'red').length;
+            const existingTeam = lobbyPlayers[data.id] ? lobbyPlayers[data.id].team : null;
             lobbyPlayers[data.id] = {
               id: data.id,
               nick: sanitizeNick(data.nick),
-              team: blueCnt <= redCnt ? 'blue' : 'red',
+              team: existingTeam || (blueCnt <= redCnt ? 'blue' : 'red'),
               isHost: false,
               lastSeen: Date.now()
             };
@@ -2006,6 +2030,10 @@
       lobbyPlayers[myClientId].team = 'blue';
       broadcastLobby();
     } else {
+      if (lobbyPlayers[myClientId]) {
+        lobbyPlayers[myClientId].team = 'blue';
+        renderLobby();
+      }
       publishMsg('events', { type: 'team', id: myClientId, team: 'blue' });
     }
   });
@@ -2015,6 +2043,10 @@
       lobbyPlayers[myClientId].team = 'red';
       broadcastLobby();
     } else {
+      if (lobbyPlayers[myClientId]) {
+        lobbyPlayers[myClientId].team = 'red';
+        renderLobby();
+      }
       publishMsg('events', { type: 'team', id: myClientId, team: 'red' });
     }
   });
