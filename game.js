@@ -192,15 +192,16 @@
   let survivalBest = parseInt(localStorage.getItem('scf_survival_best') || '0', 10) || 0;
   let practiceTotalDamage = 0;
 
-  // --- Состояние Мультиплеера (MQTT WebSocket) ---
+  // --- Состояние Свободного Мультиплеера (MQTT WebSocket, Drop-in / Drop-out) ---
   let mqttClient = null;
   let isHost = false;
-  let lobbyPlayers = {};  // clientId -> { id, nick, team, isHost, lastSeen }
+  let lobbyPlayers = {};  // clientId -> { id, nick, team, inBattle, isHost, lastSeen }
   let myClientId = 'local-' + Math.random().toString(36).slice(2, 10);
   let currentRoomName = '';
   let remoteInputs = {};  // clientId -> input object
   let heartbeatInterval = null;
   let connectTimeout = null;
+  let lastHostSnapAt = 0; // Время последнего пакета от хоста арены
 
   // Защита от XSS и мусорных символов в нике и названии комнаты
   function sanitizeNick(raw) {
@@ -1677,7 +1678,7 @@
     });
   });
 
-  // --- Логика Лобби Арены (MQTT over WSS — без сервера) ---
+  // --- Логика Свободного Лобби Арены (MQTT over WSS — каждый заходит когда хочет) ---
   function setArenaStatus(msg, isErr = false) {
     arenaStatus.textContent = msg;
     arenaStatus.style.color = isErr ? '#fb7185' : '#facc15';
@@ -1708,8 +1709,11 @@
       nameSpan.textContent = sanitizeNick(p.nick) + (p.id === myClientId ? ' (Вы)' : '');
 
       const badgeSpan = document.createElement('span');
-      badgeSpan.style.color = '#facc15';
-      badgeSpan.textContent = p.isHost ? '★ ХОСТ' : '';
+      badgeSpan.style.color = p.inBattle ? '#34d399' : '#facc15';
+      const tags = [];
+      if (p.inBattle) tags.push('⚔ В БОЮ');
+      if (p.isHost) tags.push('★');
+      badgeSpan.textContent = tags.join(' ');
 
       chip.appendChild(nameSpan);
       chip.appendChild(badgeSpan);
@@ -1719,10 +1723,54 @@
     });
   }
 
-  function broadcastLobby() {
-    if (!isHost) return;
-    renderLobby();
-    publishMsg('lobby', { type: 'lobby_update', hostId: myClientId, players: lobbyPlayers, ts: Date.now() }, true);
+  // Каждый игрок транслирует своё присутствие в собственный топик /presence/{id}
+  function publishMyPresence() {
+    if (!mqttClient || !mqttClient.connected || !currentRoomName) return;
+    const me = lobbyPlayers[myClientId];
+    if (!me) return;
+    me.lastSeen = Date.now();
+    mqttClient.publish(
+      `${TOPIC_PREFIX}${currentRoomName}/presence/${myClientId}`,
+      JSON.stringify({
+        id: myClientId,
+        nick: me.nick,
+        team: me.team,
+        inBattle: !!me.inBattle,
+        isHost: !!isHost,
+        ts: Date.now()
+      }),
+      { qos: 0, retain: true }
+    );
+  }
+
+  // Спавн бойца прямо на живую арену (если игрок вошёл посреди катки)
+  function spawnFighterInArena(playerInfo) {
+    if (fighters.some(f => f.id === playerInfo.id)) return;
+    const isBlue = playerInfo.team === 'blue';
+    const sameTeamCount = fighters.filter(f => f.team === playerInfo.team).length;
+    const x = isBlue
+      ? Math.min(420, 220 + sameTeamCount * 42)
+      : Math.max(500, 700 - sameTeamCount * 42);
+
+    const newF = new Fighter({
+      id: playerInfo.id,
+      name: sanitizeNick(playerInfo.nick),
+      team: playerInfo.team,
+      x,
+      y: 120,
+      facing: isBlue ? 1 : -1,
+      isBot: false
+    });
+    fighters.push(newF);
+    spawnText(x + newF.w / 2, 110, `${newF.name} ВОШЁЛ В БОЙ!`, newF.color, 16);
+    spawnParticles(x + newF.w / 2, 150, newF.color, 16);
+  }
+
+  function removeFighterFromArena(playerId) {
+    const idx = fighters.findIndex(f => f.id === playerId);
+    if (idx !== -1) {
+      fighters.splice(idx, 1);
+    }
   }
 
   function cleanupNetwork() {
@@ -1736,9 +1784,8 @@
     }
     if (mqttClient) {
       try {
-        if (isHost && currentRoomName) {
-          publishMsg('lobby', { type: 'host_closed', hostId: myClientId }, true);
-        } else if (currentRoomName) {
+        if (currentRoomName) {
+          mqttClient.publish(`${TOPIC_PREFIX}${currentRoomName}/presence/${myClientId}`, '', { qos: 0, retain: true });
           publishMsg('events', { type: 'leave', id: myClientId }, false);
         }
         mqttClient.end(true);
@@ -1748,91 +1795,90 @@
     lobbyPlayers = {};
     remoteInputs = {};
     isHost = false;
+    lastHostSnapAt = 0;
     setArenaButtonsDisabled(false);
     arenaLobbyView.style.display = 'none';
     arenaConnectView.style.display = 'flex';
   }
 
   window.addEventListener('beforeunload', () => {
-    if (isHost && mqttClient && mqttClient.connected && currentRoomName) {
-      publishMsg('lobby', { type: 'host_closed', hostId: myClientId }, true);
+    if (mqttClient && mqttClient.connected && currentRoomName) {
+      mqttClient.publish(`${TOPIC_PREFIX}${currentRoomName}/presence/${myClientId}`, '', { qos: 0, retain: true });
+      publishMsg('events', { type: 'leave', id: myClientId }, false);
     }
   });
 
-  function setupHostMode(room, nick) {
-    isHost = true;
+  function enterRoomLobby(room, nick, becomeHost) {
+    isHost = becomeHost;
     currentRoomName = room;
-    lobbyPlayers = {};
-    lobbyPlayers[myClientId] = { id: myClientId, nick, team: 'blue', isHost: true, lastSeen: Date.now() };
+
+    const blueCnt = Object.values(lobbyPlayers).filter(p => p.team === 'blue').length;
+    const redCnt = Object.values(lobbyPlayers).filter(p => p.team === 'red').length;
+    const defaultTeam = becomeHost ? 'blue' : (blueCnt <= redCnt ? 'blue' : 'red');
+
+    lobbyPlayers[myClientId] = {
+      id: myClientId,
+      nick,
+      team: defaultTeam,
+      inBattle: false,
+      isHost: becomeHost,
+      lastSeen: Date.now()
+    };
 
     document.getElementById('lobby-room-title').textContent = room;
-    document.getElementById('lobby-role-badge').textContent = 'ТЫ ХОСТ';
-    document.getElementById('lobby-start-btn').style.display = 'inline-block';
+    document.getElementById('lobby-role-badge').textContent = becomeHost ? 'ТЫ ХОСТ' : 'В КОМНАТЕ';
+
+    // Кнопка «В БОЙ!» доступна ВСЕМ игрокам в комнате в любой момент
+    const startArenaBtn = document.getElementById('lobby-start-btn');
+    startArenaBtn.style.display = 'inline-block';
+    startArenaBtn.textContent = 'В БОЙ!';
 
     arenaConnectView.style.display = 'none';
     arenaLobbyView.style.display = 'flex';
-    setArenaStatus('Комната создана! Выбирайте команды и жмите «Начать бой!»');
-    broadcastLobby();
+    setArenaStatus('Выбери команду и жми «В БОЙ!» (можно заходить даже посреди катки)');
+    renderLobby();
+    publishMyPresence();
 
     heartbeatInterval = setInterval(() => {
-      if (!isHost || !mqttClient || !mqttClient.connected) return;
+      if (!mqttClient || !mqttClient.connected) return;
+      publishMyPresence();
+
       const now = Date.now();
       let changed = false;
+
+      // Удаляем вылетевших игроков (не подавали сигнал больше 8 секунд)
       Object.keys(lobbyPlayers).forEach(pid => {
-        if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 12000) {
+        if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 8500) {
           delete lobbyPlayers[pid];
           delete remoteInputs[pid];
-          fighters = fighters.filter(f => f.id !== pid);
+          removeFighterFromArena(pid);
           changed = true;
         }
       });
-      if (changed) {
-        broadcastLobby();
-        if (gameState === 'playing' && gameMode === 'arena') checkArenaVictory();
-      } else {
-        // Всегда рассылаем актуальный статус комнаты (даже во время боя)
-        broadcastLobby();
-      }
-    }, 2000);
-  }
 
-  function setupGuestMode(room, nick, existingPlayers) {
-    isHost = false;
-    currentRoomName = room;
-    lobbyPlayers = existingPlayers || {};
+      // Если хост закрыл вкладку и ушёл — любой активный игрок автоматически берёт роль хоста физики
+      const activeHostExists = Object.values(lobbyPlayers).some(p => p.isHost);
+      if (!isHost && !activeHostExists) {
+        const sortedIds = Object.keys(lobbyPlayers).sort();
+        if (sortedIds[0] === myClientId) {
+          isHost = true;
+          lobbyPlayers[myClientId].isHost = true;
+          document.getElementById('lobby-role-badge').textContent = 'ТЫ ХОСТ';
+          publishMyPresence();
 
-    // Сразу показываем себя в списке, пока ждём подтверждения от хоста
-    if (!lobbyPlayers[myClientId]) {
-      const blueCnt = Object.values(lobbyPlayers).filter(p => p.team === 'blue').length;
-      const redCnt = Object.values(lobbyPlayers).filter(p => p.team === 'red').length;
-      lobbyPlayers[myClientId] = {
-        id: myClientId,
-        nick,
-        team: blueCnt <= redCnt ? 'blue' : 'red',
-        isHost: false
-      };
-    }
-
-    document.getElementById('lobby-room-title').textContent = room;
-    document.getElementById('lobby-role-badge').textContent = 'ИГРОК';
-    document.getElementById('lobby-start-btn').style.display = 'none';
-
-    arenaConnectView.style.display = 'none';
-    arenaLobbyView.style.display = 'flex';
-    setArenaStatus('Подключено к комнате! Выбери команду и жди старта хоста.');
-    renderLobby();
-
-    publishMsg('events', { type: 'join', id: myClientId, nick });
-
-    heartbeatInterval = setInterval(() => {
-      if (!isHost && mqttClient && mqttClient.connected) {
-        if (!lobbyPlayers[myClientId]) {
-          publishMsg('events', { type: 'join', id: myClientId, nick });
-        } else {
-          publishMsg('events', { type: 'ping', id: myClientId, nick });
+          // Пересобираем бойцов из тех, кто сейчас в бою
+          Object.values(lobbyPlayers).forEach(p => {
+            if (p.inBattle && !fighters.some(f => f.id === p.id)) {
+              spawnFighterInArena(p);
+            }
+          });
         }
       }
-    }, 1800);
+
+      if (changed) {
+        renderLobby();
+      }
+    }, 1500);
   }
 
   function connectToArena(modeAction, attemptIdx = 0) {
@@ -1857,15 +1903,14 @@
     const brokerUrl = MQTT_BROKERS[attemptIdx];
     setArenaStatus(attemptIdx === 0 ? 'Подключение к серверу комнат...' : 'Переключение на резервный сервер...');
 
-    const willPayload = JSON.stringify({ type: 'host_closed', hostId: myClientId });
     mqttClient = mqtt.connect(brokerUrl, {
       clientId: 'scf_' + myClientId + '_' + Math.floor(Math.random() * 10000),
       clean: true,
       connectTimeout: 4500,
       reconnectPeriod: 0,
       will: {
-        topic: `${TOPIC_PREFIX}${room}/lobby`,
-        payload: willPayload,
+        topic: `${TOPIC_PREFIX}${room}/presence/${myClientId}`,
+        payload: '',
         qos: 0,
         retain: true
       }
@@ -1893,8 +1938,6 @@
         }
 
         setArenaStatus(modeAction === 'create' ? 'Проверка названия комнаты...' : 'Поиск комнаты «' + room + '»...');
-
-        // Отправляем запрос на поиск активного хоста в комнате
         publishMsg('events', { type: 'discover', id: myClientId });
 
         setTimeout(() => {
@@ -1904,102 +1947,91 @@
           connectTimeout = null;
           setArenaButtonsDisabled(false);
 
-          const hasActiveHost = Object.values(lobbyPlayers).some(p => p.isHost);
+          const activePlayers = Object.values(lobbyPlayers);
+          const roomExists = activePlayers.length > 0;
+          const hasHost = activePlayers.some(p => p.isHost);
 
           if (modeAction === 'create') {
-            if (hasActiveHost) {
+            if (roomExists) {
               cleanupNetwork();
               setArenaStatus('Комната «' + room + '» уже существует! Нажми «Войти в комнату».', true);
             } else {
-              setupHostMode(room, nick);
+              enterRoomLobby(room, nick, true);
             }
           } else {
-            if (hasActiveHost) {
-              setupGuestMode(room, nick, lobbyPlayers);
+            if (roomExists) {
+              enterRoomLobby(room, nick, !hasHost);
             } else {
               cleanupNetwork();
               setArenaStatus('Комната «' + room + '» не найдена! Проверь название или нажми «Создать комнату».', true);
             }
           }
-        }, 1200);
+        }, 1100);
       });
     });
 
     mqttClient.on('message', (topic, message) => {
+      const raw = message.toString();
+      if (!raw) {
+        // Пустое retained-сообщение означает, что игрок вышел
+        const parts = topic.split('/');
+        const leftId = parts[parts.length - 1];
+        if (leftId && lobbyPlayers[leftId]) {
+          delete lobbyPlayers[leftId];
+          delete remoteInputs[leftId];
+          removeFighterFromArena(leftId);
+          if (arenaLobbyView.style.display === 'flex') renderLobby();
+        }
+        return;
+      }
+
       let data;
       try {
-        data = JSON.parse(message.toString());
+        data = JSON.parse(raw);
       } catch (e) {
         return;
       }
 
-      if (topic.endsWith('/lobby')) {
-        if (data.type === 'lobby_update' && data.players) {
-          if (!isHost) {
-            // Принимаем пакет, если он свежий или является прямым ответом на поиск
-            const isFresh = !data.ts || Math.abs(Date.now() - data.ts) < 60000;
-            if (isFresh) {
-              lobbyPlayers = data.players;
-              if (arenaLobbyView.style.display === 'flex') {
-                renderLobby();
-              }
-            }
+      if (topic.includes('/presence/')) {
+        if (data.id && data.id !== myClientId) {
+          // Игнорируем зависшие старые пакеты старше 25 секунд
+          if (data.ts && Math.abs(Date.now() - data.ts) > 25000) return;
+
+          lobbyPlayers[data.id] = {
+            id: data.id,
+            nick: sanitizeNick(data.nick),
+            team: data.team === 'red' ? 'red' : 'blue',
+            inBattle: !!data.inBattle,
+            isHost: !!data.isHost,
+            lastSeen: Date.now()
+          };
+
+          if (arenaLobbyView.style.display === 'flex') {
+            renderLobby();
           }
-        } else if (data.type === 'host_closed') {
-          if (!isHost && data.hostId !== myClientId) {
-            lobbyPlayers = {};
-            if (arenaLobbyView.style.display === 'flex') {
-              cleanupNetwork();
-              setArenaStatus('Хост закрыл браузер или вышел из комнаты.', true);
-              if (gameState !== 'menu') returnToMenu();
+
+          // Если мы хост — синхронизируем бойца на арене по его статусу inBattle
+          if (isHost) {
+            if (data.inBattle) {
+              const existing = fighters.find(f => f.id === data.id);
+              if (!existing) {
+                spawnFighterInArena(lobbyPlayers[data.id]);
+              } else if (existing.team !== lobbyPlayers[data.id].team) {
+                existing.applyTeamTheme(lobbyPlayers[data.id].team);
+              }
+            } else {
+              removeFighterFromArena(data.id);
             }
           }
         }
       } else if (topic.endsWith('/events')) {
-        if (isHost) {
-          if (data.type === 'discover') {
-            // Немедленно отвечаем на поиск, чтобы гость увидел актуальное лобби без задержки
-            broadcastLobby();
-          } else if (data.type === 'join' && data.id) {
-            const blueCnt = Object.values(lobbyPlayers).filter(p => p.team === 'blue').length;
-            const redCnt = Object.values(lobbyPlayers).filter(p => p.team === 'red').length;
-            const existingTeam = lobbyPlayers[data.id] ? lobbyPlayers[data.id].team : null;
-            lobbyPlayers[data.id] = {
-              id: data.id,
-              nick: sanitizeNick(data.nick),
-              team: existingTeam || (blueCnt <= redCnt ? 'blue' : 'red'),
-              isHost: false,
-              lastSeen: Date.now()
-            };
-            broadcastLobby();
-          } else if (data.type === 'ping' && data.id) {
-            if (lobbyPlayers[data.id]) {
-              lobbyPlayers[data.id].lastSeen = Date.now();
-            } else {
-              const blueCnt = Object.values(lobbyPlayers).filter(p => p.team === 'blue').length;
-              const redCnt = Object.values(lobbyPlayers).filter(p => p.team === 'red').length;
-              lobbyPlayers[data.id] = {
-                id: data.id,
-                nick: sanitizeNick(data.nick),
-                team: blueCnt <= redCnt ? 'blue' : 'red',
-                isHost: false,
-                lastSeen: Date.now()
-              };
-              broadcastLobby();
-            }
-          } else if (data.type === 'team' && data.id && lobbyPlayers[data.id]) {
-            if (data.team === 'blue' || data.team === 'red') {
-              lobbyPlayers[data.id].team = data.team;
-              lobbyPlayers[data.id].lastSeen = Date.now();
-              broadcastLobby();
-            }
-          } else if (data.type === 'leave' && data.id) {
-            delete lobbyPlayers[data.id];
-            delete remoteInputs[data.id];
-            fighters = fighters.filter(f => f.id !== data.id);
-            broadcastLobby();
-            if (gameState === 'playing' && gameMode === 'arena') checkArenaVictory();
-          }
+        if (data.type === 'discover') {
+          publishMyPresence();
+        } else if (data.type === 'leave' && data.id) {
+          delete lobbyPlayers[data.id];
+          delete remoteInputs[data.id];
+          removeFighterFromArena(data.id);
+          if (arenaLobbyView.style.display === 'flex') renderLobby();
         }
       } else if (topic.endsWith('/inputs')) {
         if (isHost && data.id && data.id !== myClientId && data.input) {
@@ -2007,10 +2039,9 @@
           if (lobbyPlayers[data.id]) lobbyPlayers[data.id].lastSeen = Date.now();
         }
       } else if (topic.endsWith('/game')) {
-        if (!isHost) {
-          if (data.type === 'start_arena' && data.fighters) {
-            launchArenaClient(data.fighters);
-          } else if (data.type === 'state') {
+        if (!isHost && gameMode === 'arena' && gameState === 'playing') {
+          if (data.type === 'state') {
+            lastHostSnapAt = Date.now();
             applyArenaSnapshot(data);
           } else if (data.type === 'arena_over') {
             endGame(data.winnerText);
@@ -2026,28 +2057,18 @@
   document.getElementById('join-room-btn').addEventListener('click', () => connectToArena('join'));
 
   document.getElementById('pick-blue-btn').addEventListener('click', () => {
-    if (isHost && lobbyPlayers[myClientId]) {
+    if (lobbyPlayers[myClientId]) {
       lobbyPlayers[myClientId].team = 'blue';
-      broadcastLobby();
-    } else {
-      if (lobbyPlayers[myClientId]) {
-        lobbyPlayers[myClientId].team = 'blue';
-        renderLobby();
-      }
-      publishMsg('events', { type: 'team', id: myClientId, team: 'blue' });
+      renderLobby();
+      publishMyPresence();
     }
   });
 
   document.getElementById('pick-red-btn').addEventListener('click', () => {
-    if (isHost && lobbyPlayers[myClientId]) {
+    if (lobbyPlayers[myClientId]) {
       lobbyPlayers[myClientId].team = 'red';
-      broadcastLobby();
-    } else {
-      if (lobbyPlayers[myClientId]) {
-        lobbyPlayers[myClientId].team = 'red';
-        renderLobby();
-      }
-      publishMsg('events', { type: 'team', id: myClientId, team: 'red' });
+      renderLobby();
+      publishMyPresence();
     }
   });
 
@@ -2056,56 +2077,54 @@
     setArenaStatus('');
   });
 
+  // Свободный вход на арену по кнопке «В БОЙ!» для любого игрока в комнате
   document.getElementById('lobby-start-btn').addEventListener('click', () => {
-    if (!isHost) return;
-    const list = Object.values(lobbyPlayers);
-    let bIdx = 0;
-    let rIdx = 0;
+    const me = lobbyPlayers[myClientId];
+    if (!me) return;
 
-    fighters = list.map(p => {
-      const isBlue = p.team === 'blue';
-      const x = isBlue ? Math.min(420, 220 + (bIdx++ * 42)) : Math.max(500, 700 - (rIdx++ * 42));
-      return new Fighter({
-        id: p.id,
-        name: sanitizeNick(p.nick),
-        team: p.team,
-        x,
-        y: 260,
-        facing: isBlue ? 1 : -1,
-        isBot: false
-      });
+    me.inBattle = true;
+    renderLobby();
+    publishMyPresence();
+
+    // Добавляем себя (и всех, кто уже в бою) на арену
+    Object.values(lobbyPlayers).forEach(p => {
+      if (p.inBattle && !fighters.some(f => f.id === p.id)) {
+        spawnFighterInArena(p);
+      }
     });
 
-    const initPayload = fighters.map(f => ({
-      id: f.id,
-      name: f.name,
-      team: f.team,
-      x: f.x,
-      y: f.y,
-      facing: f.facing
-    }));
+    // Если у нас уже был свой боец (например, после реванша) — воскрешаем его
+    const myFighter = fighters.find(f => f.id === myClientId);
+    if (myFighter) {
+      myFighter.applyTeamTheme(me.team);
+      myFighter.reset(me.team === 'blue' ? 1 : -1);
+    }
 
-    publishMsg('game', { type: 'start_arena', fighters: initPayload });
     startMatchUI('arena');
   });
 
-  function launchArenaClient(initList) {
-    fighters = initList.map(f => new Fighter({
-      id: f.id,
-      name: sanitizeNick(f.name),
-      team: f.team,
-      x: f.x,
-      y: f.y,
-      facing: f.facing,
-      isBot: false
-    }));
-    startMatchUI('arena');
-  }
-
   function applyArenaSnapshot(snap) {
+    // Синхронизируем список активных бойцов с тем, что прислал хост
+    const snapIds = new Set(snap.fighters.map(sf => sf.id));
+    fighters = fighters.filter(f => snapIds.has(f.id));
+
     snap.fighters.forEach(sf => {
-      const f = fighters.find(item => item.id === sf.id);
-      if (!f) return;
+      let f = fighters.find(item => item.id === sf.id);
+      if (!f) {
+        f = new Fighter({
+          id: sf.id,
+          name: sanitizeNick(sf.name || 'Боец'),
+          team: sf.team === 'red' ? 'red' : 'blue',
+          x: sf.x,
+          y: sf.y,
+          facing: sf.facing || 1,
+          isBot: false
+        });
+        fighters.push(f);
+      } else if (sf.team && f.team !== sf.team) {
+        f.applyTeamTheme(sf.team);
+      }
+
       f.x = sf.x;
       f.y = sf.y;
       f.vx = sf.vx;
@@ -2127,10 +2146,15 @@
 
   function checkArenaVictory() {
     if (!isHost) return;
-    const blueAlive = fighters.some(f => f.team === 'blue' && f.hp > 0);
-    const redAlive = fighters.some(f => f.team === 'red' && f.hp > 0);
+    // Победа засчитывается только если на арене есть игроки обеих команд и одна из команд полностью выбита
+    const blueAll = fighters.filter(f => f.team === 'blue');
+    const redAll = fighters.filter(f => f.team === 'red');
+    if (blueAll.length === 0 || redAll.length === 0) return;
+
+    const blueAlive = blueAll.some(f => f.hp > 0);
+    const redAlive = redAll.some(f => f.hp > 0);
     if (!blueAlive || !redAlive) {
-      const winText = blueAlive ? 'ПОБЕДА СИНИХ!' : (redAlive ? 'ПОБЕДА КРАСНЫХ!' : 'НИЧЬЯ!');
+      const winText = blueAlive ? 'ПОБЕДА СИНИХ!' : 'ПОБЕДА КРАСНЫХ!';
       publishMsg('game', { type: 'arena_over', winnerText: winText });
       endGame(winText);
     }
@@ -2240,6 +2264,15 @@
     floatingTexts = [];
     slashEffects = [];
     resetAllInputs();
+
+    // Если мы были в онлайн-комнате, возвращаемся в её лобби (в статус «в лобби»), чтобы можно было сменить команду или снова войти в бой
+    if (gameMode === 'arena' && lobbyPlayers[myClientId]) {
+      lobbyPlayers[myClientId].inBattle = false;
+      removeFighterFromArena(myClientId);
+      renderLobby();
+      publishMyPresence();
+    }
+
     gameState = 'menu';
     hud.classList.add('hidden');
     overlay.classList.remove('visible');
@@ -2253,11 +2286,9 @@
 
   restartBtn.addEventListener('click', () => {
     if (gameMode === 'arena') {
-      if (isHost) {
-        document.getElementById('lobby-start-btn').click();
-      } else {
-        returnToMenu();
-      }
+      // В Арене любой игрок может возродиться и продолжить бой
+      fighters.forEach(f => f.reset(f.team === 'blue' ? 1 : -1));
+      startMatchUI('arena');
     } else {
       startSoloMatch(gameMode);
     }
@@ -2271,19 +2302,21 @@
     if (!me) return;
 
     if (gameMode === 'arena') {
-      const blueHp = fighters.filter(f => f.team === 'blue').reduce((s, f) => s + f.hp, 0);
-      const blueMax = Math.max(MAX_HP, fighters.filter(f => f.team === 'blue').length * MAX_HP);
-      const redHp = fighters.filter(f => f.team === 'red').reduce((s, f) => s + f.hp, 0);
-      const redMax = Math.max(MAX_HP, fighters.filter(f => f.team === 'red').length * MAX_HP);
+      const blueFighters = fighters.filter(f => f.team === 'blue');
+      const redFighters = fighters.filter(f => f.team === 'red');
+      const blueHp = blueFighters.reduce((s, f) => s + f.hp, 0);
+      const blueMax = Math.max(MAX_HP, blueFighters.length * MAX_HP);
+      const redHp = redFighters.reduce((s, f) => s + f.hp, 0);
+      const redMax = Math.max(MAX_HP, redFighters.length * MAX_HP);
 
-      p1NameLabel.textContent = 'Синие';
-      botNameLabel.textContent = 'Красные';
+      p1NameLabel.textContent = `Синие (${blueFighters.length})`;
+      botNameLabel.textContent = `Красные (${redFighters.length})`;
       p1HpText.textContent = `${blueHp} / ${blueMax} HP`;
       p1HpBar.style.width = `${(blueHp / blueMax) * 100}%`;
       botHpText.textContent = `${redHp} / ${redMax} HP`;
       botHpBar.style.width = `${(redHp / redMax) * 100}%`;
 
-      const redTop = fighters.find(f => f.team === 'red') || me;
+      const redTop = redFighters[0] || me;
       botMult.textContent = `+${redTop.bonusPct}%`;
       botMult.style.color = redTop.bonusPct >= 50 ? '#facc15' : '#fb7185';
       botCombo.textContent = redTop.comboCount > 0 ? `КОМБО: ${redTop.comboCount} 🔥` : 'КОМБО: 0';
@@ -2447,6 +2480,8 @@
               type: 'state',
               fighters: fighters.map(f => ({
                 id: f.id,
+                name: f.name,
+                team: f.team,
                 x: Math.round(f.x * 10) / 10,
                 y: Math.round(f.y * 10) / 10,
                 vx: Math.round(f.vx * 10) / 10,
@@ -2473,8 +2508,15 @@
               }))
             });
           }
-        } else if (animTick % 2 === 0 && mqttClient && mqttClient.connected) {
-          publishMsg('inputs', { id: myClientId, input: readLocalInput() });
+        } else {
+          // Если хост в лобби (ещё не зашёл на арену), гость сам симулирует бой у себя, пока хост не присоединится
+          const hostInBattle = Object.values(lobbyPlayers).some(p => p.isHost && p.inBattle);
+          if (!hostInBattle && Date.now() - lastHostSnapAt > 600) {
+            fighters.forEach(f => f.update(fighters));
+            updateProjectiles();
+          } else if (animTick % 2 === 0 && mqttClient && mqttClient.connected) {
+            publishMsg('inputs', { id: myClientId, input: readLocalInput() });
+          }
         }
       } else {
         fighters.forEach(f => f.update(fighters));
