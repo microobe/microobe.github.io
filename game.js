@@ -195,7 +195,10 @@
   let myClientId = 'p_' + Math.random().toString(36).slice(2, 10);
   let currentRoomName = '';
   let heartbeatInterval = null;
+  let stateSyncInterval = null;
   let connectTimeout = null;
+  let arenaMatchStartTime = 0;
+  let arenaHadBothTeams = false;
   let projSeq = 0;
   let processedHitIds = new Set();
 
@@ -721,6 +724,10 @@
           hasHit: false
         };
       }
+
+      if (gameMode === 'arena' && this.id === myClientId) {
+        sendArenaStateNow();
+      }
     }
 
     startDownDash() {
@@ -741,6 +748,10 @@
       this.vy = 19.5;
       spawnParticles(this.x + this.w / 2, this.y + this.h / 2, '#facc15', 10);
       SFX.downDashStart();
+
+      if (gameMode === 'arena' && this.id === myClientId) {
+        sendArenaStateNow();
+      }
     }
 
     releaseEnergyBall() {
@@ -978,16 +989,18 @@
     }
 
     update(allFighters) {
-      // Удалённый игрок в Арене плавно интерполируется по своим приходящим координатам
+      // Удалённый игрок в Арене интерполируется с учётом его текущей скорости
       if (this.isRemote) {
+        this.targetX += this.vx * 0.55;
+        this.targetY += this.vy * 0.55;
         const dx = this.targetX - this.x;
         const dy = this.targetY - this.y;
-        if (Math.hypot(dx, dy) > 140) {
+        if (Math.hypot(dx, dy) > 150) {
           this.x = this.targetX;
           this.y = this.targetY;
         } else {
-          this.x += dx * 0.38;
-          this.y += dy * 0.38;
+          this.x += dx * 0.42;
+          this.y += dy * 0.42;
         }
         if (this.hitstun > 0) this.hitstun--;
         if (this.shieldBrokenTimer > 0) this.shieldBrokenTimer--;
@@ -1723,7 +1736,7 @@
 
   // Мгновенная отправка состояния нашего бойца в сеть
   function sendArenaStateNow() {
-    if (gameMode !== 'arena' || !mqttClient || !mqttClient.connected || !currentRoomName) return;
+    if (gameMode !== 'arena' || gameState !== 'playing' || !mqttClient || !mqttClient.connected || !currentRoomName) return;
     const myF = fighters.find(f => f.id === myClientId);
     if (!myF) return;
 
@@ -1768,6 +1781,7 @@
         isBot: false,
         isRemote: true
       });
+      if (typeof info.hp === 'number') f.hp = info.hp;
       fighters.push(f);
     } else if (info.team && f.team !== info.team) {
       f.applyTeamTheme(info.team);
@@ -1789,6 +1803,10 @@
     if (heartbeatInterval) {
       clearInterval(heartbeatInterval);
       heartbeatInterval = null;
+    }
+    if (stateSyncInterval) {
+      clearInterval(stateSyncInterval);
+      stateSyncInterval = null;
     }
     if (mqttClient) {
       try {
@@ -1839,6 +1857,13 @@
     publishMyPresence();
     publishRoomMsg('events', { type: 'ping', id: myClientId }, false);
 
+    // Независимый таймер синхронизации позиции (работает даже при смене фокуса вкладок)
+    stateSyncInterval = setInterval(() => {
+      if (gameMode === 'arena' && gameState === 'playing') {
+        sendArenaStateNow();
+      }
+    }, 35);
+
     heartbeatInterval = setInterval(() => {
       if (!mqttClient || !mqttClient.connected) return;
       publishMyPresence();
@@ -1846,19 +1871,18 @@
       const now = Date.now();
       let changed = false;
 
-      // Очищаем тех, кто закрыл вкладку и не подаёт сигнал больше 8 секунд
+      // Увеличенные таймауты (20с для лобби, 15с для арены), чтобы фоновая вкладка на одном ПК не отключалась при переключении окон
       Object.keys(lobbyPlayers).forEach(pid => {
-        if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 8500) {
+        if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 20000) {
           delete lobbyPlayers[pid];
           removeFighterFromArena(pid);
           changed = true;
         }
       });
 
-      // Удаляем с арены призраков, от которых давно не было координат
       for (let i = fighters.length - 1; i >= 0; i--) {
         const f = fighters[i];
-        if (f.isRemote && now - f.lastSyncAt > 4500) {
+        if (f.isRemote && now - f.lastSyncAt > 15000) {
           fighters.splice(i, 1);
         }
       }
@@ -2036,7 +2060,14 @@
           if (gameMode === 'arena' && gameState === 'playing') {
             if (!projectiles.some(p => p.id === data.proj.id)) {
               projectiles.push({ ...data.proj });
+              SFX.shoot(!!data.proj.isCharged);
             }
+          }
+        } else if (data.type === 'destroy_proj' && data.projId) {
+          const pIdx = projectiles.findIndex(p => p.id === data.projId);
+          if (pIdx !== -1) {
+            const removed = projectiles.splice(pIdx, 1)[0];
+            spawnParticles(removed.x, removed.y, removed.color, removed.isCharged ? 20 : 10);
           }
         } else if (data.type === 'hit_target' && data.targetId === myClientId) {
           if (gameMode === 'arena' && gameState === 'playing' && !processedHitIds.has(data.hitId)) {
@@ -2119,6 +2150,8 @@
     if (!me) return;
 
     me.inBattle = true;
+    arenaMatchStartTime = Date.now();
+    arenaHadBothTeams = false;
     renderLobby();
     publishMyPresence();
 
@@ -2152,14 +2185,26 @@
 
   function checkArenaVictory() {
     if (gameMode !== 'arena' || gameState !== 'playing') return;
+    // Даём 2 секунды после входа в бой на синхронизацию игроков
+    if (Date.now() - arenaMatchStartTime < 2000) return;
+
     const blueAll = fighters.filter(f => f.team === 'blue');
     const redAll = fighters.filter(f => f.team === 'red');
-    // Завершаем матч только если в бою участвовали обе команды и одна из них полностью выбита
-    if (blueAll.length === 0 || redAll.length === 0) return;
+
+    if (blueAll.length > 0 && redAll.length > 0) {
+      arenaHadBothTeams = true;
+    }
+
+    // Завершаем матч только если в бою действительно сошлись обе команды и одна из них полностью выбита
+    if (!arenaHadBothTeams || blueAll.length === 0 || redAll.length === 0) return;
 
     const blueAlive = blueAll.some(f => f.hp > 0);
     const redAlive = redAll.some(f => f.hp > 0);
     if (!blueAlive || !redAlive) {
+      if (lobbyPlayers[myClientId]) {
+        lobbyPlayers[myClientId].inBattle = false;
+        publishMyPresence();
+      }
       const winText = blueAlive ? 'ПОБЕДА СИНИХ!' : 'ПОБЕДА КРАСНЫХ!';
       endGame(winText);
     }
@@ -2304,30 +2349,39 @@
     if (!me) return;
 
     if (gameMode === 'arena') {
-      const blueFighters = fighters.filter(f => f.team === 'blue');
-      const redFighters = fighters.filter(f => f.team === 'red');
-      const blueHp = blueFighters.reduce((s, f) => s + f.hp, 0);
-      const blueMax = Math.max(MAX_HP, blueFighters.length * MAX_HP);
-      const redHp = redFighters.reduce((s, f) => s + f.hp, 0);
-      const redMax = Math.max(MAX_HP, redFighters.length * MAX_HP);
+      // Левая полоска: строго личное HP и статы самого игрока (союзники в HUD не выводятся)
+      p1NameLabel.textContent = `${me.name} (Вы)`;
+      p1HpText.textContent = `${me.hp} / ${MAX_HP} HP`;
+      p1HpBar.style.width = `${(me.hp / MAX_HP) * 100}%`;
 
-      p1NameLabel.textContent = `Синие (${blueFighters.length})`;
-      botNameLabel.textContent = `Красные (${redFighters.length})`;
-      p1HpText.textContent = `${blueHp} / ${blueMax} HP`;
-      p1HpBar.style.width = `${(blueHp / blueMax) * 100}%`;
-      botHpText.textContent = `${redHp} / ${redMax} HP`;
-      botHpBar.style.width = `${(redHp / redMax) * 100}%`;
+      // Правая полоска: одна общая полоса HP на всех противников
+      const enemies = fighters.filter(f => f.team !== me.team);
+      const enemiesHp = enemies.reduce((s, f) => s + f.hp, 0);
+      const enemiesMax = Math.max(MAX_HP, enemies.length * MAX_HP);
 
-      const redTop = redFighters[0] || me;
-      botMult.textContent = `+${redTop.bonusPct}%`;
-      botMult.style.color = redTop.bonusPct >= 50 ? '#facc15' : '#fb7185';
-      botCombo.textContent = redTop.comboCount > 0 ? `КОМБО: ${redTop.comboCount} 🔥` : 'КОМБО: 0';
-      botCombo.classList.toggle('active', redTop.comboCount > 0);
-      if (redTop.shieldBrokenTimer > 0) {
-        botShield.textContent = `ЩИТ СЛОМАН: ${(redTop.shieldBrokenTimer / 60).toFixed(1)}с`;
-        botShield.classList.add('broken');
+      botNameLabel.textContent = enemies.length > 1 ? `Враги (${enemies.length})` : (enemies[0] ? enemies[0].name : 'Ожидание врага...');
+      botHpText.textContent = enemies.length > 0 ? `${enemiesHp} / ${enemiesMax} HP` : `0 / ${MAX_HP} HP`;
+      botHpBar.style.width = enemies.length > 0 ? `${(enemiesHp / enemiesMax) * 100}%` : '0%';
+
+      const activeEnemy = enemies.find(f => f.hp > 0) || enemies[0];
+      if (activeEnemy) {
+        botMult.textContent = `+${activeEnemy.bonusPct}%`;
+        botMult.style.color = activeEnemy.bonusPct >= 50 ? '#facc15' : '#fb7185';
+        botCombo.textContent = activeEnemy.comboCount > 0 ? `КОМБО: ${activeEnemy.comboCount} 🔥` : 'КОМБО: 0';
+        botCombo.classList.toggle('active', activeEnemy.comboCount > 0);
+        if (activeEnemy.shieldBrokenTimer > 0) {
+          botShield.textContent = `ЩИТ СЛОМАН: ${(activeEnemy.shieldBrokenTimer / 60).toFixed(1)}с`;
+          botShield.classList.add('broken');
+        } else {
+          botShield.textContent = activeEnemy.isShielding ? 'ЩИТ: АКТИВЕН' : 'ЩИТ: ГОТОВ';
+          botShield.classList.remove('broken');
+        }
       } else {
-        botShield.textContent = redTop.isShielding ? 'ЩИТ: АКТИВЕН' : 'ЩИТ: ГОТОВ';
+        botMult.textContent = '+0%';
+        botMult.style.color = '#fb7185';
+        botCombo.textContent = 'КОМБО: 0';
+        botCombo.classList.remove('active');
+        botShield.textContent = 'ЩИТ: —';
         botShield.classList.remove('broken');
       }
     } else if (gameMode === 'practice') {
@@ -2428,6 +2482,9 @@
               spawnText(p.x, p.y - 12, 'БЛОК!', '#7dd3fc', 14);
               SFX.block();
             }
+            if (gameMode === 'arena' && p.ownerId === myClientId) {
+              publishRoomMsg('events', { type: 'destroy_proj', projId: p.id });
+            }
             hitDone = true;
             break;
           }
@@ -2443,6 +2500,9 @@
               hitColor: p.color,
               label: p.isCharged ? 'МЕГА-ШАР!' : null
             });
+            if (gameMode === 'arena') {
+              publishRoomMsg('events', { type: 'destroy_proj', projId: p.id });
+            }
           }
           spawnParticles(p.x, p.y, p.color, p.isCharged ? 24 : 10);
           hitDone = true;
@@ -2481,13 +2541,8 @@
       fighters.forEach(f => f.update(fighters));
       updateProjectiles();
 
-      if (gameMode === 'arena') {
-        if (animTick % 3 === 0) {
-          sendArenaStateNow();
-        }
-        if (animTick % 20 === 0) {
-          checkArenaVictory();
-        }
+      if (gameMode === 'arena' && animTick % 20 === 0) {
+        checkArenaVictory();
       }
     }
 
