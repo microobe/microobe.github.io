@@ -1,4 +1,4 @@
-#(() => {
+(() => {
   const canvas = document.getElementById('game');
   const ctx = canvas.getContext('2d');
 
@@ -10,14 +10,14 @@
 
   // Константы физики и механик
   const GRAVITY = 0.65;
-  const MAX_HP = 1000;
+  const MAX_HP = 5000;
   const COMBO_TIMEOUT = 150;          // ~2.5 сек при 60 FPS до окончания серии комбо
   const PCT_GAIN_PER_HIT = 12;        // Сколько добавочного % прибавляется за попадание
   const PCT_LOSS_ON_HIT = 18;         // Сколько добавочного % теряется, когда тебя бьёт враг
   const MAX_CHARGE_FRAMES = 50;       // Время полной зарядки шара (~0.8 сек)
   const SHIELD_BREAK_COOLDOWN = 420;  // 7 секунд перезарядки при поломке щита (60 FPS * 7)
 
-  // Единый облачный MQTT-брокер для всех устройств (никаких прыжков между разными серверами)
+  // Единый облачный MQTT-брокер для всех устройств
   const MQTT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
   const TOPIC_PREFIX = 'scf-super-combo-fight/v6/rooms/';
 
@@ -108,9 +108,13 @@
           playTone({ type: 'square', freqStart: 520, freqEnd: 880, duration: 0.16, gain: 0.12, delay: 0.04 });
         }
       },
-      hit: (heavy = false) => {
-        playTone({ type: 'square', freqStart: heavy ? 190 : 250, freqEnd: 55, duration: heavy ? 0.18 : 0.11, gain: heavy ? 0.22 : 0.15 });
-        playNoise({ duration: heavy ? 0.14 : 0.08, gain: heavy ? 0.2 : 0.13, filterFreq: 750 });
+      hit: (heavy = false, airLevel = 0) => {
+        const pitchBoost = 1 + Math.min(airLevel, 5) * 0.14;
+        playTone({ type: 'square', freqStart: (heavy ? 190 : 250) * pitchBoost, freqEnd: 55, duration: heavy ? 0.18 : 0.11, gain: heavy ? 0.22 : 0.15 });
+        playNoise({ duration: heavy ? 0.14 : 0.08, gain: heavy ? 0.2 : 0.13, filterFreq: 750 * pitchBoost });
+        if (airLevel > 0) {
+          playTone({ type: 'triangle', freqStart: 480 * pitchBoost, freqEnd: 920 * pitchBoost, duration: 0.14, gain: 0.14, delay: 0.02 });
+        }
       },
       shoot: (charged = false) => {
         if (charged) {
@@ -149,7 +153,9 @@
       chargeChance: 0.0,
       dashChance: 0.05,
       jumpAttackChance: 0.15,
-      shieldChance: 0.15
+      shieldChance: 0.25,
+      shieldHoldMin: 48,      // Держит щит минимум ~0.8с, поэтому его легко поймать и сломать
+      recklessShieldChance: 0.30
     },
     medium: {
       label: 'Бот (Средний)',
@@ -162,7 +168,9 @@
       chargeChance: 0.35,
       dashChance: 0.25,
       jumpAttackChance: 0.40,
-      shieldChance: 0.48
+      shieldChance: 0.55,
+      shieldHoldMin: 30,      // Держит щит ~0.5с, иногда не успевает убрать под меч
+      recklessShieldChance: 0.18
     },
     hard: {
       label: 'Бот (Сложный)',
@@ -175,7 +183,25 @@
       chargeChance: 0.65,
       dashChance: 0.50,
       jumpAttackChance: 0.65,
-      shieldChance: 0.80
+      shieldChance: 0.80,
+      shieldHoldMin: 12,
+      recklessShieldChance: 0.04
+    },
+    impossible: {
+      label: 'Бот (НЕВОЗМОЖНО)',
+      isImpossible: true,
+      thinkMin: 1,
+      thinkRand: 1,
+      moveSpeed: 1.15,
+      chaseChance: 1.0,
+      attackChance: 1.0,
+      shootChance: 1.0,
+      chargeChance: 0.25,
+      dashChance: 1.0,
+      jumpAttackChance: 1.0,
+      shieldChance: 1.0,
+      shieldHoldMin: 0,
+      recklessShieldChance: 0.0
     }
   };
 
@@ -189,10 +215,10 @@
   let survivalBest = parseInt(localStorage.getItem('scf_survival_best') || '0', 10) || 0;
   let practiceTotalDamage = 0;
 
-  // --- Состояние Распределённого Мультиплеера (MQTT + локальный BroadcastChannel для 0ms на одном ПК) ---
+  // --- Состояние Распределённого Мультиплеера ---
   let mqttClient = null;
   let localBus = null;
-  let lobbyPlayers = {};  // clientId -> { id, nick, team, inBattle, lastSeen }
+  let lobbyPlayers = {};
   let myClientId = 'p_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
   let currentRoomName = '';
   let inRoomLobby = false;
@@ -206,7 +232,6 @@
   let lastSentStateHash = '';
   let lastSentStateTime = 0;
 
-  // Защита от XSS и мусорных символов в нике и названии комнаты
   function sanitizeNick(raw) {
     const cleaned = String(raw || '').replace(/[<>&"'`\\/\x00-\x1F\x7F]/g, '').trim().slice(0, 14);
     return cleaned || 'Боец';
@@ -299,7 +324,7 @@
       left: !!(keys['KeyA'] || keys['ArrowLeft'] || charKeys['a'] || charKeys['ф']),
       right: !!(keys['KeyD'] || keys['ArrowRight'] || charKeys['d'] || charKeys['в']),
       jump: !!(keys['KeyW'] || keys['ArrowUp'] || keys['Space'] || charKeys['w'] || charKeys['ц']),
-      down: !!(keys['KeyS'] || keys['ArrowDown'] || charKeys['s'] || charKeys['ы']),
+      down: !!(keys['KeyS'] || keys['ArrowDown'] || keys['s'] || charKeys['ы']),
       atk: !!(keys['KeyC'] || keys['c'] || charKeys['с']),
       shoot: !!(keys['KeyV'] || keys['KeyM'] || charKeys['м'] || charKeys['v'] || charKeys['m'] || charKeys['ь']),
       shield: !!(keys['KeyF'] || keys['f'] || charKeys['а']),
@@ -610,6 +635,7 @@
       this.bonusPct = 0;
       this.comboCount = 0;
       this.comboTimer = 0;
+      this.airHits = 0;
 
       this.punchStage = 0;
       this.punchChainTimer = 0;
@@ -627,6 +653,7 @@
 
       this.isShielding = false;
       this.shieldBrokenTimer = 0;
+      this.shieldHoldTimer = 0;
 
       this.grounded = false;
       this.jumpsLeft = 2;
@@ -640,6 +667,7 @@
 
       this.aiTimer = 0;
       this.aiMoveDir = 0;
+      this.aiSlamChase = false;
     }
 
     getDamageMultiplier() {
@@ -648,6 +676,7 @@
 
     breakShield(fromRemote = false) {
       this.isShielding = false;
+      this.shieldHoldTimer = 0;
       this.shieldBrokenTimer = SHIELD_BREAK_COOLDOWN;
       this.hitstun = 34;
       this.vx = -this.facing * 5.5;
@@ -897,36 +926,217 @@
       if (!inp.atk) this.atkKeyPressed = false;
     }
 
+    // --- Продвинутый кибер-разум для режима «Невозможно» ---
+    updateImpossibleBot(target, cfg) {
+      const myCx = this.x + this.w / 2;
+      const myCy = this.y + this.h / 2;
+      const tCx = target.x + target.w / 2;
+      const tCy = target.y + target.h / 2;
+      const dx = tCx - myCx;
+      const dy = tCy - myCy; // > 0 если игрок НИЖЕ бота, < 0 если игрок ВЫШЕ бота
+      const dist = Math.abs(dx);
+      const dirToTarget = Math.sign(dx) || this.facing;
+
+      // Проверяем, не закрывает ли игрока верхняя платформа (левая: 240..410, правая: 550..720)
+      const isPlayerUnderUpperPlatform =
+        target.y > 280 &&
+        ((tCx > 235 && tCx < 415) || (tCx > 545 && tCx < 725));
+      const isBotAboveUpperPlatform = this.y + this.h <= 290;
+      const blockedByUpperPlatform = isPlayerUnderUpperPlatform && isBotAboveUpperPlatform;
+
+      // 1. Идеальный щит: ставится ТОЛЬКО если летит слабый энергошар и игрок не вплотную.
+      // Никогда не ставится просто так и мгновенно снимается, если игрок подходит близко.
+      const incomingWeakOrb = projectiles.find(p =>
+        p.team !== this.team &&
+        !p.isCharged &&
+        Math.abs(p.x - myCx) < 165 &&
+        Math.abs(p.y - myCy) < 55 &&
+        Math.sign(p.vx) === Math.sign(myCx - p.x)
+      );
+
+      if (this.shieldBrokenTimer <= 0 && incomingWeakOrb && dist > 105 && !this.downDashing && !this.attack) {
+        this.isShielding = true;
+        this.isCharging = false;
+        this.chargeFrames = 0;
+        this.facing = Math.sign(incomingWeakOrb.x - myCx) || this.facing;
+        return;
+      } else {
+        this.isShielding = false;
+      }
+
+      // 2. Спасение от падения с арены
+      if (this.x < 195) {
+        this.facing = 1;
+        if (this.dashCooldown <= 0 && this.y > 260) this.dash();
+        if (this.jumpsLeft > 0 && this.vy > 0) this.jump();
+        this.vx += cfg.moveSpeed;
+        return;
+      }
+      if (this.x + this.w > 765) {
+        this.facing = -1;
+        if (this.dashCooldown <= 0 && this.y > 260) this.dash();
+        if (this.jumpsLeft > 0 && this.vy > 0) this.jump();
+        this.vx -= cfg.moveSpeed;
+        return;
+      }
+
+      // 3. Обход верхней платформы: если игрок спрятался под платформой, бот не висит над ним,
+      // а слезает к ближайшему краю платформы, спрыгивает на нижний ярус и добивает мечом!
+      if (blockedByUpperPlatform) {
+        this.isCharging = false;
+        this.chargeFrames = 0;
+        this.aiSlamChase = false;
+
+        let dropTargetX;
+        if (tCx < 480) {
+          dropTargetX = Math.abs(myCx - 455) < Math.abs(myCx - 210) ? 455 : 210;
+        } else {
+          dropTargetX = Math.abs(myCx - 505) < Math.abs(myCx - 750) ? 505 : 750;
+        }
+
+        const dirToDrop = Math.sign(dropTargetX - myCx) || 1;
+        this.facing = dirToDrop;
+        this.vx += dirToDrop * cfg.moveSpeed;
+
+        if (Math.abs(dropTargetX - myCx) > 85 && this.dashCooldown <= 0 && this.grounded) {
+          this.dash();
+        }
+        return;
+      }
+
+      // 4. Идеальный уворот рывком в сторону, если игрок над ботом (особенно при ударе сверху)
+      const playerAbove = dy < -42 && dist < 135;
+      const playerDownSlamming = target.downDashing && dy < 20 && dist < 175;
+      if ((playerAbove || playerDownSlamming) && this.dashCooldown <= 0 && !this.downDashing) {
+        let evadeDir = dx >= 0 ? -1 : 1;
+        if (this.x < 270) evadeDir = 1;
+        if (this.x + this.w > 690) evadeDir = -1;
+        this.facing = evadeDir;
+        this.isCharging = false;
+        this.chargeFrames = 0;
+        this.dash();
+        return;
+      }
+
+      // 5. Атака сверху (S) и продолжение воздушного комбо
+      if (!this.grounded) {
+        if (dy > 38 && dist < 44 && this.downDashCooldown <= 0 && !this.downDashing) {
+          this.isCharging = false;
+          this.chargeFrames = 0;
+          this.aiSlamChase = true;
+          this.startDownDash();
+          return;
+        }
+
+        if (this.aiSlamChase && this.vy > -3 && this.jumpsLeft > 0 && dist < 170) {
+          this.jump();
+          this.aiSlamChase = false;
+        }
+      } else {
+        this.aiSlamChase = false;
+      }
+
+      // 6. Ближний бой: если игрок близко — рубит мечом (и подпрыгивает для воздушного комбо)
+      if (dist <= 82 && Math.abs(dy) < 62 && !this.downDashing) {
+        this.isCharging = false;
+        this.chargeFrames = 0;
+        this.facing = dirToTarget;
+
+        if (this.grounded && this.jumpsLeft > 0 && Math.random() < 0.42) {
+          this.jump();
+        }
+        this.startNormalAttack();
+        if (this.dashTimer <= 0 && !this.attack) {
+          this.vx += dirToTarget * cfg.moveSpeed * 0.6;
+        }
+        return;
+      }
+
+      // 7. Дальняя дистанция: если игрок далеко — сразу же стреляет энергошарами
+      if (dist > 225 && !this.downDashing) {
+        this.facing = dirToTarget;
+        if (!this.isCharging && this.shotCooldown <= 0) {
+          this.isCharging = true;
+          this.chargeFrames = 1;
+          if (Math.random() > cfg.chargeChance) {
+            this.releaseEnergyBall();
+          }
+        } else if (this.isCharging) {
+          this.chargeFrames++;
+          if (this.chargeFrames >= MAX_CHARGE_FRAMES || dist < 240) {
+            this.releaseEnergyBall();
+          }
+        }
+      } else if (this.isCharging) {
+        this.releaseEnergyBall();
+      }
+
+      // 8. Воздушное сближение и заход на удар сверху
+      if (this.dashTimer <= 0 && !this.attack && !this.downDashing) {
+        this.facing = dirToTarget;
+        this.vx += dirToTarget * cfg.moveSpeed;
+
+        if (dist > 170 && dist < 340 && this.dashCooldown <= 0 && this.shotCooldown > 0) {
+          this.dash();
+          return;
+        }
+
+        if (this.grounded && this.jumpsLeft > 0 && (dy < -45 || (dist < 165 && this.downDashCooldown <= 0))) {
+          this.jump();
+        } else if (!this.grounded && this.jumpsLeft > 0 && this.vy > 1 && dy < 25 && dist < 150) {
+          this.jump();
+        }
+      }
+    }
+
     updateBot(enemies) {
       if (this.hitstun > 0 || enemies.length === 0) return;
 
       const target = enemies[0];
       const cfg = getActiveBotDifficulty();
+
+      if (cfg.isImpossible) {
+        this.updateImpossibleBot(target, cfg);
+        return;
+      }
+
       const dx = (target.x + target.w / 2) - (this.x + this.w / 2);
       const dy = (target.y + target.h / 2) - (this.y + this.h / 2);
       const dist = Math.abs(dx);
 
-      const incomingSmallOrb = projectiles.find(p =>
+      if (this.shieldHoldTimer > 0) {
+        this.shieldHoldTimer--;
+      }
+
+      const incomingOrb = projectiles.find(p =>
         p.team !== this.team &&
-        !p.isCharged &&
-        Math.abs(p.x - (this.x + this.w / 2)) < 175 &&
+        Math.abs(p.x - (this.x + this.w / 2)) < 185 &&
         Math.sign(p.vx) === Math.sign((this.x + this.w / 2) - p.x)
       );
 
-      const dangerBreakNearby =
-        (dist < 95 && (target.attack || target.downDashing)) ||
-        projectiles.some(p => p.team !== this.team && p.isCharged && Math.abs(p.x - (this.x + this.w / 2)) < 220);
-
+      // Логика щита для лёгкого/среднего/сложного ботов:
+      // Держат щит минимальное время (shieldHoldTimer), поэтому не убирают его за 1 мс до удара мечом
       if (this.shieldBrokenTimer <= 0 && !this.isCharging && !this.attack && !this.downDashing) {
-        if (incomingSmallOrb && !dangerBreakNearby && Math.random() < cfg.shieldChance) {
-          this.isShielding = true;
-          this.aiMoveDir = 0;
-          return;
-        } else if (this.isShielding && (!incomingSmallOrb || dangerBreakNearby)) {
-          this.isShielding = false;
+        if (this.isShielding) {
+          if (this.shieldHoldTimer <= 0 && !incomingOrb && dist > 115) {
+            this.isShielding = false;
+          } else {
+            this.aiMoveDir = 0;
+            return;
+          }
+        } else {
+          const triggerByOrb = incomingOrb && Math.random() < cfg.shieldChance;
+          const triggerReckless = dist < 105 && (target.attack || Math.random() < cfg.recklessShieldChance * 0.08);
+          if (triggerByOrb || triggerReckless) {
+            this.isShielding = true;
+            this.shieldHoldTimer = cfg.shieldHoldMin + Math.floor(Math.random() * 18);
+            this.aiMoveDir = 0;
+            return;
+          }
         }
       } else {
         this.isShielding = false;
+        this.shieldHoldTimer = 0;
       }
 
       if (this.isCharging) {
@@ -1069,6 +1279,7 @@
           if (rectsOverlap(this, opp)) {
             this.downDashHit = true;
             this.downDashing = false;
+            this.grounded = false;
             this.vy = -10.5;
             this.jumpsLeft = 1;
 
@@ -1123,6 +1334,10 @@
             this.vy = 0;
             this.grounded = true;
             this.jumpsLeft = 2;
+
+            if (this.airHits > 0) {
+              this.airHits = 0;
+            }
 
             if (this.downDashing) {
               this.downDashing = false;
@@ -1184,7 +1399,6 @@
         }
       }
     }
-
     applyHitToTarget(target, {
       baseDmg,
       baseKb,
@@ -1195,16 +1409,25 @@
       pctGain = PCT_GAIN_PER_HIT,
       silentHitSound = false
     }) {
+      // Воздушное комбо: первый удар в воздухе x1, каждый следующий без касания земли x2, x4, x8...
+      let airMultiplier = 1;
+      let airLevel = 0;
+      if (!this.grounded) {
+        airMultiplier = Math.pow(2, this.airHits);
+        this.airHits++;
+        airLevel = this.airHits - 1;
+      }
+
       this.comboCount++;
       this.comboTimer = COMBO_TIMEOUT;
-      this.bonusPct += pctGain;
+      this.bonusPct += pctGain * airMultiplier;
 
       const multiplier = this.getDamageMultiplier();
-      const finalDamage = Math.round(baseDmg * multiplier);
-      const knockbackPower = baseKb * multiplier;
+      const finalDamage = Math.round(baseDmg * multiplier * airMultiplier);
+      const knockbackPower = baseKb * multiplier * (1 + (airMultiplier - 1) * 0.25);
 
       if (!silentHitSound) {
-        SFX.hit(finalDamage >= 34);
+        SFX.hit(finalDamage >= 34 || airLevel > 0, airLevel);
       }
 
       if (gameMode === 'practice') {
@@ -1218,11 +1441,13 @@
         target.bonusPct = Math.max(0, target.bonusPct - PCT_LOSS_ON_HIT);
         target.comboCount = 0;
         target.comboTimer = 0;
+        target.airHits = 0;
         target.attack = null;
         target.isCharging = false;
         target.chargeFrames = 0;
         target.downDashing = false;
         target.isShielding = false;
+        target.shieldHoldTimer = 0;
 
         target.vx = dir * knockbackPower;
         target.vy = Math.min(-1.2, liftY * (0.85 + (multiplier - 1) * 0.45));
@@ -1245,15 +1470,18 @@
 
       const hitX = target.x + target.w / 2;
       const hitY = target.y + target.h / 2;
-      spawnParticles(hitX, hitY, hitColor, 16);
+      spawnParticles(hitX, hitY, airMultiplier > 1 ? '#e879f9' : hitColor, airMultiplier > 1 ? 22 : 16);
 
-      const dmgText = label ? `${label} -${finalDamage} (+${this.bonusPct}%)` : `-${finalDamage} (+${this.bonusPct}%)`;
-      spawnText(hitX, target.y - 12, dmgText, '#facc15', 16);
+      const airTag = airMultiplier > 1 ? ` ⚡ВОЗДУХ x${airMultiplier}` : '';
+      const dmgText = label
+        ? `${label}${airTag} -${finalDamage} (+${this.bonusPct}%)`
+        : `${airTag ? airTag.trim() + ' ' : ''}-${finalDamage} (+${this.bonusPct}%)`;
+      spawnText(hitX, target.y - 12, dmgText, airMultiplier > 1 ? '#f0abfc' : '#facc15', airMultiplier > 1 ? 18 : 16);
 
       if (!target.isRemote && prevTargetBonus > target.bonusPct) {
         spawnText(hitX, target.y + 12, `-${prevTargetBonus - target.bonusPct}% бонуса`, '#fb7185', 13);
       }
-      triggerShake(Math.min(13, 2.5 + knockbackPower * 0.45), 8);
+      triggerShake(Math.min(14, 2.5 + knockbackPower * 0.45), 8);
 
       if (gameMode !== 'practice' && !target.isRemote && target.hp <= 0) {
         if (gameMode === 'survival' && target.isBot) {
@@ -1271,12 +1499,14 @@
       this.comboCount = 0;
       this.comboTimer = 0;
       this.bonusPct = 0;
+      this.airHits = 0;
       this.punchStage = 0;
       this.attack = null;
       this.isCharging = false;
       this.chargeFrames = 0;
       this.downDashing = false;
       this.isShielding = false;
+      this.shieldHoldTimer = 0;
       this.hitstun = 15;
 
       this.x = W / 2 - this.w / 2 + (this.team === 'red' ? 80 : -80);
@@ -1299,7 +1529,16 @@
       const speed = Math.abs(this.vx);
       const isFlash = this.hitstun > 0 && this.hitstun % 4 < 2;
 
-      if (this.bonusPct >= 50) {
+      // Аура воздушного комбо
+      if (!this.grounded && this.airHits >= 1) {
+        const airAura = ctx.createRadialGradient(cx, cy, 6, cx, cy, 48);
+        airAura.addColorStop(0, 'rgba(217, 70, 239, 0.35)');
+        airAura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = airAura;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 48, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (this.bonusPct >= 50) {
         const auraGrad = ctx.createRadialGradient(cx, cy, 8, cx, cy, 46);
         auraGrad.addColorStop(0, this.color + '44');
         auraGrad.addColorStop(1, 'rgba(0,0,0,0)');
@@ -1317,7 +1556,7 @@
       ctx.rotate(leanAngle);
       ctx.scale(this.facing, 1);
 
-      // Шарф
+      // Шарф с развевающейся анимацией
       const wave = Math.sin(animTick * 0.22 + (this.team === 'red' ? 2 : 0)) * 4 + Math.min(10, speed * 1.1);
       ctx.beginPath();
       ctx.moveTo(-6, -15);
@@ -1354,7 +1593,7 @@
       roundRect(ctx, -10, -12, 21, 18, 5);
       ctx.fill();
 
-      // Энергоядро
+      // Энергоядро в груди
       ctx.fillStyle = isFlash ? '#ffffff' : this.color;
       ctx.shadowColor = this.color;
       ctx.shadowBlur = 8;
@@ -1369,7 +1608,7 @@
       ctx.arc(-4, -12, 8, Math.PI, Math.PI * 2);
       ctx.fill();
 
-      // Шлем и гребень
+      // Шлем и рог-гребень
       ctx.fillStyle = isFlash ? '#ffffff' : this.armorMid;
       roundRect(ctx, -12, -33, 24, 20, 8);
       ctx.fill();
@@ -1382,7 +1621,7 @@
       ctx.closePath();
       ctx.fill();
 
-      // Визор
+      // Неоновый визор
       ctx.fillStyle = isFlash ? '#0d0f17' : this.color;
       ctx.shadowColor = this.color;
       ctx.shadowBlur = 10;
@@ -1390,7 +1629,7 @@
       ctx.fill();
       ctx.shadowBlur = 0;
 
-      // Кибер-клинок
+      // Кибер-клинок в руке
       let swordAngle = -0.65;
       let handX = 6;
       let handY = 2;
@@ -1473,7 +1712,7 @@
         ctx.restore();
       }
 
-      // Свечение удара вниз
+      // Свечение удара вниз (S)
       if (this.downDashing) {
         const pulse = Math.sin(animTick * 0.6) * 3;
         drawCrescentSlash(
@@ -1491,7 +1730,7 @@
         );
       }
 
-      // Дуги взмахов меча
+      // Дуги взмахов меча (1-2-3)
       if (this.attack) {
         const a = this.attack;
         const hitbox = this.getAttackHitbox();
@@ -1567,13 +1806,16 @@
         ctx.fillText(`${this.name} (${this.hp})`, cx, this.y - 28);
       }
 
+      const nextAirMult = Math.pow(2, this.airHits);
+      const airBadge = (!this.grounded && this.airHits > 0) ? ` | ⚡x${nextAirMult}` : '';
+
       if (this.shieldBrokenTimer > 0) {
         const secLeft = (this.shieldBrokenTimer / 60).toFixed(1);
         ctx.fillStyle = '#fb7185';
-        ctx.fillText(`+${this.bonusPct}% | ЩИТ ${secLeft}с`, cx, this.y - 14);
+        ctx.fillText(`+${this.bonusPct}%${airBadge} | ЩИТ ${secLeft}с`, cx, this.y - 14);
       } else {
-        ctx.fillStyle = this.bonusPct > 0 ? '#facc15' : '#94a3b8';
-        ctx.fillText(`+${this.bonusPct}%`, cx, this.y - 14);
+        ctx.fillStyle = airBadge ? '#f0abfc' : (this.bonusPct > 0 ? '#facc15' : '#94a3b8');
+        ctx.fillText(`+${this.bonusPct}%${airBadge}`, cx, this.y - 14);
       }
 
       ctx.restore();
@@ -1654,6 +1896,22 @@
   const restartBtn = document.getElementById('restart-btn');
   const menuBtn = document.getElementById('menu-btn');
 
+  // Таймер раунда
+  let matchStartTime = 0;
+  let matchElapsedMs = 0;
+
+  function formatMatchTime(ms) {
+    const safeMs = Math.max(0, ms);
+    const totalTenths = Math.floor(safeMs / 100);
+    const tenths = totalTenths % 10;
+    const totalSeconds = Math.floor(totalTenths / 10);
+    const seconds = totalSeconds % 60;
+    const minutes = Math.floor(totalSeconds / 60);
+    const mm = String(minutes).padStart(2, '0');
+    const ss = String(seconds).padStart(2, '0');
+    return `${mm}:${ss}.${tenths}`;
+  }
+
   nickInput.value = sanitizeNick(localStorage.getItem('scf_player_nick') || 'Боец_' + Math.floor(100 + Math.random() * 900));
   menuSurvivalBest.textContent = survivalBest;
 
@@ -1681,7 +1939,7 @@
     });
   });
 
-  // --- Логика Распределённой Арены (единый брокер MQTT + локальный BroadcastChannel) ---
+  // --- Логика Распределённой Арены (Единый сервер EMQX + BroadcastChannel) ---
   function setArenaStatus(msg, isErr = false) {
     arenaStatus.textContent = msg;
     arenaStatus.style.color = isErr ? '#fb7185' : '#facc15';
@@ -1694,19 +1952,12 @@
 
   function publishRoomMsg(channel, payload) {
     if (!currentRoomName) return;
-    const topic = `${TOPIC_PREFIX}${currentRoomName}/${channel}`;
-    const raw = JSON.stringify(payload);
-
+    const envelope = { _sender: myClientId, _channel: channel, payload };
     if (localBus) {
-      try {
-        localBus.postMessage({ topic, raw });
-      } catch (e) {}
+      try { localBus.postMessage(envelope); } catch (e) {}
     }
-
     if (mqttClient && mqttClient.connected) {
-      try {
-        mqttClient.publish(topic, raw, { qos: 0, retain: false });
-      } catch (e) {}
+      mqttClient.publish(`${TOPIC_PREFIX}${currentRoomName}/${channel}`, JSON.stringify(payload), { qos: 0 });
     }
   }
 
@@ -1732,13 +1983,12 @@
     });
   }
 
-  // Отправка нашего присутствия (без retain/will, чтобы EMQX не обрывал сокет между ПК)
   function publishMyPresence() {
     if (!currentRoomName || !inRoomLobby) return;
     const me = lobbyPlayers[myClientId];
     if (!me) return;
     me.lastSeen = Date.now();
-    publishRoomMsg('presence', {
+    publishRoomMsg(`presence/${myClientId}`, {
       id: myClientId,
       nick: me.nick,
       team: me.team,
@@ -1746,13 +1996,13 @@
     });
   }
 
-  // Отправка состояния нашего бойца (до 11 раз в сек в MQTT, мгновенно в BroadcastChannel)
   function sendArenaStateNow(force = false) {
     if (gameMode !== 'arena' || gameState !== 'playing' || !currentRoomName) return;
     const myF = fighters.find(f => f.id === myClientId);
     if (!myF) return;
 
-    const payload = {
+    const now = Date.now();
+    const stateObj = {
       id: myF.id,
       name: myF.name,
       team: myF.team,
@@ -1764,6 +2014,8 @@
       hp: myF.hp,
       bonusPct: myF.bonusPct,
       comboCount: myF.comboCount,
+      airHits: myF.airHits,
+      grounded: myF.grounded,
       isShielding: myF.isShielding,
       shieldBrokenTimer: myF.shieldBrokenTimer,
       isCharging: myF.isCharging,
@@ -1773,49 +2025,34 @@
       attack: myF.attack
     };
 
-    const topic = `${TOPIC_PREFIX}${currentRoomName}/state/${myClientId}`;
-    const raw = JSON.stringify(payload);
-
-    if (localBus) {
-      try {
-        localBus.postMessage({ topic, raw });
-      } catch (e) {}
+    const hash = `${stateObj.x}|${stateObj.y}|${stateObj.facing}|${stateObj.hp}|${stateObj.isShielding}|${stateObj.isCharging}|${stateObj.downDashing}|${stateObj.attack ? stateObj.attack.stage : 0}`;
+    if (!force && hash === lastSentStateHash && now - lastSentStateTime < 1200) {
+      return;
     }
 
-    const now = Date.now();
-    const stateHash = `${payload.x}_${payload.y}_${payload.facing}_${payload.hp}_${payload.isShielding}_${payload.isCharging}_${payload.downDashing}_${payload.attack ? payload.attack.stage : 0}`;
-    if (mqttClient && mqttClient.connected) {
-      if (force || (stateHash !== lastSentStateHash && now - lastSentStateTime >= 85) || now - lastSentStateTime >= 400) {
-        lastSentStateHash = stateHash;
-        lastSentStateTime = now;
-        try {
-          mqttClient.publish(topic, raw, { qos: 0, retain: false });
-        } catch (e) {}
-      }
-    }
+    lastSentStateHash = hash;
+    lastSentStateTime = now;
+    publishRoomMsg(`state/${myClientId}`, stateObj);
   }
 
   function ensureRemoteFighter(info) {
-    if (!info || info.id === myClientId) return null;
+    if (info.id === myClientId) return null;
     let f = fighters.find(item => item.id === info.id);
-    const team = info.team === 'red' ? 'red' : 'blue';
     if (!f) {
-      const isBlue = team === 'blue';
+      const isBlue = info.team === 'blue';
       f = new Fighter({
         id: info.id,
         name: sanitizeNick(info.nick || info.name || 'Боец'),
-        team,
-        x: info.x ?? (isBlue ? 260 : 660),
-        y: info.y ?? 200,
+        team: isBlue ? 'blue' : 'red',
+        x: info.x ?? (isBlue ? 250 : 670),
+        y: info.y ?? 220,
         facing: info.facing ?? (isBlue ? 1 : -1),
         isBot: false,
         isRemote: true
       });
-      if (typeof info.hp === 'number') f.hp = info.hp;
       fighters.push(f);
-    } else {
-      if (f.team !== team) f.applyTeamTheme(team);
-      if (info.nick || info.name) f.name = sanitizeNick(info.nick || info.name);
+    } else if (info.team && f.team !== info.team) {
+      f.applyTeamTheme(info.team);
     }
     f.lastSyncAt = Date.now();
     return f;
@@ -1826,19 +2063,52 @@
     if (idx !== -1) fighters.splice(idx, 1);
   }
 
-  function handleIncomingNetworkMessage(topic, raw) {
-    if (!raw) return;
-
-    let data;
-    try {
-      data = JSON.parse(raw);
-    } catch (e) {
-      return;
+  function cleanupNetwork() {
+    inRoomLobby = false;
+    if (connectTimeout) {
+      clearTimeout(connectTimeout);
+      connectTimeout = null;
     }
+    if (heartbeatInterval) {
+      clearInterval(heartbeatInterval);
+      heartbeatInterval = null;
+    }
+    if (stateSyncInterval) {
+      clearInterval(stateSyncInterval);
+      stateSyncInterval = null;
+    }
+    if (currentRoomName) {
+      publishRoomMsg('events', { type: 'leave', id: myClientId });
+    }
+    if (localBus) {
+      try { localBus.close(); } catch (e) {}
+      localBus = null;
+    }
+    if (mqttClient) {
+      try {
+        mqttClient.end(true);
+      } catch (e) {}
+      mqttClient = null;
+    }
+    lobbyPlayers = {};
+    processedHitIds.clear();
+    lastSentStateHash = '';
+    setArenaButtonsDisabled(false);
+    arenaLobbyView.style.display = 'none';
+    arenaConnectView.style.display = 'flex';
+  }
 
-    if (topic.endsWith('/presence')) {
+  window.addEventListener('beforeunload', () => {
+    if (currentRoomName) {
+      publishRoomMsg('events', { type: 'leave', id: myClientId });
+    }
+  });
+
+  function handleIncomingNetworkMessage(channel, data) {
+    if (!data || typeof data !== 'object') return;
+
+    if (channel.startsWith('presence/')) {
       if (data.id && data.id !== myClientId) {
-        const prev = lobbyPlayers[data.id];
         lobbyPlayers[data.id] = {
           id: data.id,
           nick: sanitizeNick(data.nick),
@@ -1854,26 +2124,26 @@
         if (gameMode === 'arena' && gameState === 'playing') {
           if (data.inBattle) {
             ensureRemoteFighter(lobbyPlayers[data.id]);
-            if (!prev || !prev.inBattle) {
-              setTimeout(() => sendArenaStateNow(true), 60);
-            }
           } else {
             removeFighterFromArena(data.id);
           }
         }
       }
-    } else if (topic.includes('/state/')) {
+    } else if (channel.startsWith('state/')) {
       if (data.id && data.id !== myClientId) {
-        lobbyPlayers[data.id] = {
-          id: data.id,
-          nick: sanitizeNick(data.name || (lobbyPlayers[data.id] && lobbyPlayers[data.id].nick) || 'Боец'),
-          team: data.team === 'red' ? 'red' : 'blue',
-          inBattle: true,
-          lastSeen: Date.now()
-        };
-
-        if (arenaLobbyView.style.display === 'flex') {
-          renderLobby();
+        if (!lobbyPlayers[data.id]) {
+          lobbyPlayers[data.id] = {
+            id: data.id,
+            nick: sanitizeNick(data.name || 'Боец'),
+            team: data.team === 'red' ? 'red' : 'blue',
+            inBattle: true,
+            lastSeen: Date.now()
+          };
+          if (arenaLobbyView.style.display === 'flex') renderLobby();
+        } else {
+          lobbyPlayers[data.id].lastSeen = Date.now();
+          lobbyPlayers[data.id].inBattle = true;
+          lobbyPlayers[data.id].team = data.team === 'red' ? 'red' : 'blue';
         }
 
         if (gameMode === 'arena' && gameState === 'playing') {
@@ -1887,6 +2157,8 @@
             rf.hp = data.hp;
             rf.bonusPct = data.bonusPct;
             rf.comboCount = data.comboCount;
+            rf.airHits = data.airHits || 0;
+            rf.grounded = !!data.grounded;
             rf.isShielding = data.isShielding;
             rf.shieldBrokenTimer = data.shieldBrokenTimer;
             rf.isCharging = data.isCharging;
@@ -1897,16 +2169,13 @@
           }
         }
       }
-    } else if (topic.endsWith('/events')) {
-      if (data.type === 'ping' && data.id !== myClientId) {
-        // Отвечаем только если мы уже официально находимся в комнате (а не на этапе проверки существования)
+    } else if (channel === 'events') {
+      if (data.type === 'ping') {
         if (inRoomLobby) {
           publishMyPresence();
-          if (gameMode === 'arena' && gameState === 'playing') {
-            setTimeout(() => sendArenaStateNow(true), 50);
-          }
+          if (gameMode === 'arena' && gameState === 'playing') sendArenaStateNow(true);
         }
-      } else if (data.type === 'leave' && data.id && data.id !== myClientId) {
+      } else if (data.type === 'leave' && data.id) {
         delete lobbyPlayers[data.id];
         removeFighterFromArena(data.id);
         if (arenaLobbyView.style.display === 'flex') renderLobby();
@@ -1919,10 +2188,7 @@
         }
       } else if (data.type === 'destroy_proj' && data.projId) {
         const pIdx = projectiles.findIndex(p => p.id === data.projId);
-        if (pIdx !== -1) {
-          const removed = projectiles.splice(pIdx, 1)[0];
-          spawnParticles(removed.x, removed.y, removed.color, removed.isCharged ? 20 : 10);
-        }
+        if (pIdx !== -1) projectiles.splice(pIdx, 1);
       } else if (data.type === 'hit_target' && data.targetId === myClientId) {
         if (gameMode === 'arena' && gameState === 'playing' && !processedHitIds.has(data.hitId)) {
           processedHitIds.add(data.hitId);
@@ -1937,6 +2203,7 @@
             myF.bonusPct = Math.max(0, myF.bonusPct - PCT_LOSS_ON_HIT);
             myF.comboCount = 0;
             myF.comboTimer = 0;
+            myF.airHits = 0;
             myF.attack = null;
             myF.isCharging = false;
             myF.chargeFrames = 0;
@@ -1971,46 +2238,6 @@
     }
   }
 
-  function cleanupNetwork() {
-    if (connectTimeout) {
-      clearTimeout(connectTimeout);
-      connectTimeout = null;
-    }
-    if (heartbeatInterval) {
-      clearInterval(heartbeatInterval);
-      heartbeatInterval = null;
-    }
-    if (stateSyncInterval) {
-      clearInterval(stateSyncInterval);
-      stateSyncInterval = null;
-    }
-    if (currentRoomName && inRoomLobby) {
-      publishRoomMsg('events', { type: 'leave', id: myClientId });
-    }
-    inRoomLobby = false;
-    if (localBus) {
-      try { localBus.close(); } catch (e) {}
-      localBus = null;
-    }
-    if (mqttClient) {
-      try {
-        mqttClient.end(true);
-      } catch (e) {}
-      mqttClient = null;
-    }
-    lobbyPlayers = {};
-    processedHitIds.clear();
-    setArenaButtonsDisabled(false);
-    arenaLobbyView.style.display = 'none';
-    arenaConnectView.style.display = 'flex';
-  }
-
-  window.addEventListener('beforeunload', () => {
-    if (currentRoomName && inRoomLobby) {
-      publishRoomMsg('events', { type: 'leave', id: myClientId });
-    }
-  });
-
   function enterRoomLobby(room, nick) {
     currentRoomName = room;
     inRoomLobby = true;
@@ -2037,13 +2264,6 @@
     publishMyPresence();
     publishRoomMsg('events', { type: 'ping', id: myClientId });
 
-    // Периодическая синхронизация состояния бойца
-    stateSyncInterval = setInterval(() => {
-      if (gameMode === 'arena' && gameState === 'playing') {
-        sendArenaStateNow(false);
-      }
-    }, 55);
-
     heartbeatInterval = setInterval(() => {
       publishMyPresence();
 
@@ -2051,7 +2271,7 @@
       let changed = false;
 
       Object.keys(lobbyPlayers).forEach(pid => {
-        if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 25000) {
+        if (pid !== myClientId && now - (lobbyPlayers[pid].lastSeen || now) > 20000) {
           delete lobbyPlayers[pid];
           removeFighterFromArena(pid);
           changed = true;
@@ -2060,7 +2280,7 @@
 
       for (let i = fighters.length - 1; i >= 0; i--) {
         const f = fighters[i];
-        if (f.isRemote && now - f.lastSyncAt > 18000) {
+        if (f.isRemote && now - f.lastSyncAt > 15000) {
           fighters.splice(i, 1);
         }
       }
@@ -2069,6 +2289,12 @@
         renderLobby();
       }
     }, 2000);
+
+    stateSyncInterval = setInterval(() => {
+      if (gameMode === 'arena' && gameState === 'playing') {
+        sendArenaStateNow(false);
+      }
+    }, 85);
   }
 
   function connectToArena(modeAction) {
@@ -2087,96 +2313,93 @@
     setArenaStatus('Подключение к серверу комнат...');
 
     if (typeof BroadcastChannel !== 'undefined') {
-      localBus = new BroadcastChannel(`scf_room_${room}`);
+      localBus = new BroadcastChannel(`scf_room_channel_${room}`);
       localBus.onmessage = (ev) => {
-        if (ev.data && ev.data.topic) {
-          handleIncomingNetworkMessage(ev.data.topic, ev.data.raw);
-        }
+        const msg = ev.data;
+        if (!msg || msg._sender === myClientId) return;
+        handleIncomingNetworkMessage(msg._channel, msg.payload);
       };
     }
 
-    if (typeof mqtt === 'undefined') {
-      setArenaStatus('Библиотека сети не загрузилась. Проверь интернет и обнови страницу.', true);
+    let resolved = false;
+    const finishRoomCheck = () => {
+      if (resolved) return;
+      resolved = true;
+      if (connectTimeout) {
+        clearTimeout(connectTimeout);
+        connectTimeout = null;
+      }
       setArenaButtonsDisabled(false);
+
+      const roomExists = Object.keys(lobbyPlayers).length > 0;
+      if (modeAction === 'create') {
+        if (roomExists) {
+          cleanupNetwork();
+          setArenaStatus('Комната «' + room + '» уже существует! Нажми «Войти в комнату».', true);
+        } else {
+          enterRoomLobby(room, nick);
+        }
+      } else {
+        if (roomExists) {
+          enterRoomLobby(room, nick);
+        } else {
+          cleanupNetwork();
+          setArenaStatus('Комната «' + room + '» не найдена! Проверь название или нажми «Создать комнату».', true);
+        }
+      }
+    };
+
+    if (typeof mqtt === 'undefined') {
+      publishRoomMsg('events', { type: 'ping', id: myClientId });
+      setTimeout(finishRoomCheck, 400);
       return;
     }
 
     mqttClient = mqtt.connect(MQTT_BROKER_URL, {
-      clientId: 'scf_' + myClientId + '_' + Math.floor(Math.random() * 100000),
+      clientId: 'scf_' + myClientId + '_' + Math.floor(Math.random() * 10000),
       clean: true,
-      keepalive: 30,
       connectTimeout: 7000,
       reconnectPeriod: 1500
     });
 
-    let resolved = false;
-    const handleFailure = () => {
-      if (resolved) return;
-      resolved = true;
-      cleanupNetwork();
-      setArenaStatus('Не удалось подключиться к облаку. Проверь интернет и попробуй снова.', true);
-    };
-
-    connectTimeout = setTimeout(handleFailure, 8000);
+    connectTimeout = setTimeout(() => {
+      if (!resolved) {
+        cleanupNetwork();
+        setArenaStatus('Сервер не отвечает. Проверь интернет и попробуй ещё раз.', true);
+      }
+    }, 8500);
 
     mqttClient.on('connect', () => {
-      mqttClient.subscribe(`${TOPIC_PREFIX}${room}/#`, { qos: 0 }, (err) => {
-        if (err) {
-          if (!resolved) handleFailure();
-          return;
-        }
-
-        // Если это авто-реконнект во время игры — просто заново объявляем себя в комнате
-        if (resolved && inRoomLobby) {
-          publishMyPresence();
-          if (gameMode === 'arena' && gameState === 'playing') {
-            sendArenaStateNow(true);
-          }
-          return;
-        }
+      mqttClient.subscribe(`${TOPIC_PREFIX}${room}/#`, (err) => {
+        if (err) return;
 
         setArenaStatus(modeAction === 'create' ? 'Проверка названия комнаты...' : 'Поиск комнаты «' + room + '»...');
-        // Шлём два пинга с небольшим интервалом для надёжности
         publishRoomMsg('events', { type: 'ping', id: myClientId });
         setTimeout(() => {
           if (!resolved) publishRoomMsg('events', { type: 'ping', id: myClientId });
-        }, 450);
+        }, 700);
 
-        // Даём 2.1 секунды на отклик с другого компьютера через интернет
-        setTimeout(() => {
-          if (resolved) return;
-          resolved = true;
-          clearTimeout(connectTimeout);
-          connectTimeout = null;
-          setArenaButtonsDisabled(false);
-
-          const roomExists = Object.keys(lobbyPlayers).length > 0;
-
-          if (modeAction === 'create') {
-            if (roomExists) {
-              cleanupNetwork();
-              setArenaStatus('Комната «' + room + '» уже существует! Нажми «Войти в комнату».', true);
-            } else {
-              enterRoomLobby(room, nick);
-            }
-          } else {
-            if (roomExists) {
-              enterRoomLobby(room, nick);
-            } else {
-              cleanupNetwork();
-              setArenaStatus('Комната «' + room + '» не найдена! Проверь название или нажми «Создать комнату».', true);
-            }
-          }
-        }, 2100);
+        if (inRoomLobby) {
+          publishMyPresence();
+          if (gameMode === 'arena' && gameState === 'playing') sendArenaStateNow(true);
+        } else {
+          setTimeout(finishRoomCheck, 2100);
+        }
       });
     });
 
     mqttClient.on('message', (topic, message) => {
-      handleIncomingNetworkMessage(topic, message.toString());
-    });
-
-    mqttClient.on('error', () => {
-      if (!resolved) handleFailure();
+      const raw = message.toString();
+      if (!raw) return;
+      let data;
+      try {
+        data = JSON.parse(raw);
+      } catch (e) {
+        return;
+      }
+      const prefix = `${TOPIC_PREFIX}${room}/`;
+      const channel = topic.startsWith(prefix) ? topic.slice(prefix.length) : topic;
+      handleIncomingNetworkMessage(channel, data);
     });
   }
 
@@ -2204,7 +2427,6 @@
     setArenaStatus('');
   });
 
-  // Свободный вход в бой в любой момент для каждого игрока
   document.getElementById('lobby-start-btn').addEventListener('click', () => {
     const me = lobbyPlayers[myClientId];
     if (!me) return;
@@ -2230,7 +2452,6 @@
 
     fighters = [myFighter];
 
-    // Подгружаем всех, кто уже в бою в этой комнате
     Object.values(lobbyPlayers).forEach(p => {
       if (p.id !== myClientId && p.inBattle) {
         ensureRemoteFighter(p);
@@ -2238,17 +2459,11 @@
     });
 
     startMatchUI('arena');
-
-    // Отправляем статус входа в бой с небольшой разноской во времени, чтобы брокер не отбросил пакеты
     publishMyPresence();
     setTimeout(() => {
-      publishMyPresence();
       sendArenaStateNow(true);
       publishRoomMsg('events', { type: 'ping', id: myClientId });
-    }, 120);
-    setTimeout(() => {
-      sendArenaStateNow(true);
-    }, 450);
+    }, 80);
   });
 
   function checkArenaVictory() {
@@ -2261,16 +2476,11 @@
     if (blueAll.length > 0 && redAll.length > 0) {
       arenaHadBothTeams = true;
     }
-
     if (!arenaHadBothTeams || blueAll.length === 0 || redAll.length === 0) return;
 
     const blueAlive = blueAll.some(f => f.hp > 0);
     const redAlive = redAll.some(f => f.hp > 0);
     if (!blueAlive || !redAlive) {
-      if (lobbyPlayers[myClientId]) {
-        lobbyPlayers[myClientId].inBattle = false;
-        publishMyPresence();
-      }
       const winText = blueAlive ? 'ПОБЕДА СИНИХ!' : 'ПОБЕДА КРАСНЫХ!';
       endGame(winText);
     }
@@ -2286,31 +2496,23 @@
     resetAllInputs();
     gameState = 'playing';
 
+    matchStartTime = performance.now();
+    matchElapsedMs = 0;
+
     hud.classList.remove('hidden');
     startMenu.classList.remove('visible');
     overlay.classList.remove('visible');
+    centerHud.classList.add('visible');
     if (document.activeElement) document.activeElement.blur();
 
-    if (mode === 'arena') {
-      p1HpBarBg.classList.remove('hidden');
-      botHpBarBg.classList.remove('hidden');
-      centerHud.classList.add('visible');
-      centerMainStat.textContent = 'АРЕНА';
-      centerSubStat.textContent = currentRoomName.toUpperCase();
-    } else if (mode === 'practice') {
+    if (mode === 'practice') {
       p1HpBarBg.classList.add('hidden');
       botHpBarBg.classList.add('hidden');
       p1HpText.textContent = 'БЕССМЕРТИЕ';
       botHpText.textContent = 'БЕССМЕРТИЕ';
-      centerHud.classList.add('visible');
-    } else if (mode === 'survival') {
-      p1HpBarBg.classList.remove('hidden');
-      botHpBarBg.classList.remove('hidden');
-      centerHud.classList.add('visible');
     } else {
       p1HpBarBg.classList.remove('hidden');
       botHpBarBg.classList.remove('hidden');
-      centerHud.classList.remove('visible');
     }
   }
 
@@ -2360,16 +2562,19 @@
 
   function endGame(text) {
     gameState = 'gameover';
+    matchElapsedMs = performance.now() - matchStartTime;
+    const finalTimeStr = formatMatchTime(matchElapsedMs);
     resetAllInputs();
+
+    gameoverStats.style.display = 'block';
     if (gameMode === 'survival') {
       winnerText.textContent = 'ВЫЖИВАНИЕ ОКОНЧЕНО';
       winnerText.style.color = '#facc15';
-      gameoverStats.style.display = 'block';
-      gameoverStats.innerHTML = `Убито ботов за забег: <span style="color:#38bdf8;font-size:20px;">${survivalKills}</span><br>Личный рекорд: <span style="color:#facc15;">${survivalBest}</span>`;
+      gameoverStats.innerHTML = `Убито ботов за забег: <span style="color:#38bdf8;font-size:20px;">${survivalKills}</span><br>Личный рекорд: <span style="color:#facc15;">${survivalBest}</span><br>Время забега: <span style="color:#34d399;font-size:18px;">${finalTimeStr}</span>`;
     } else {
       winnerText.textContent = text;
       winnerText.style.color = text.includes('КРАСНЫХ') || text.includes('БОТ') ? '#fb7185' : '#38bdf8';
-      gameoverStats.style.display = 'none';
+      gameoverStats.innerHTML = `Длительность раунда: <span style="color:#facc15;font-size:20px;">${finalTimeStr}</span>`;
     }
     overlay.classList.add('visible');
   }
@@ -2414,38 +2619,42 @@
     const me = fighters.find(f => f.id === myClientId) || fighters[0];
     if (!me) return;
 
+    const timeStr = formatMatchTime(matchElapsedMs);
+
     if (gameMode === 'arena') {
+      centerMainStat.textContent = timeStr;
+      centerSubStat.textContent = `АРЕНА • ${currentRoomName.toUpperCase()}`;
+
+      const enemies = fighters.filter(f => f.team !== me.team);
+      const enemyHp = enemies.reduce((s, f) => s + f.hp, 0);
+      const enemyMax = Math.max(MAX_HP, enemies.length * MAX_HP);
+
       p1NameLabel.textContent = `${me.name} (Вы)`;
       p1HpText.textContent = `${me.hp} / ${MAX_HP} HP`;
       p1HpBar.style.width = `${(me.hp / MAX_HP) * 100}%`;
 
-      const enemies = fighters.filter(f => f.team !== me.team);
-      const enemiesHp = enemies.reduce((s, f) => s + f.hp, 0);
-      const enemiesMax = Math.max(MAX_HP, enemies.length * MAX_HP);
+      botNameLabel.textContent = enemies.length > 0 ? `Враги (${enemies.length})` : 'Ожидание врагов...';
+      botHpText.textContent = `${enemyHp} / ${enemyMax} HP`;
+      botHpBar.style.width = `${(enemyHp / enemyMax) * 100}%`;
 
-      botNameLabel.textContent = enemies.length > 1 ? `Враги (${enemies.length})` : (enemies[0] ? enemies[0].name : 'Ожидание врага...');
-      botHpText.textContent = enemies.length > 0 ? `${enemiesHp} / ${enemiesMax} HP` : `0 / ${MAX_HP} HP`;
-      botHpBar.style.width = enemies.length > 0 ? `${(enemiesHp / enemiesMax) * 100}%` : '0%';
-
-      const activeEnemy = enemies.find(f => f.hp > 0) || enemies[0];
-      if (activeEnemy) {
-        botMult.textContent = `+${activeEnemy.bonusPct}%`;
-        botMult.style.color = activeEnemy.bonusPct >= 50 ? '#facc15' : '#fb7185';
-        botCombo.textContent = activeEnemy.comboCount > 0 ? `КОМБО: ${activeEnemy.comboCount} 🔥` : 'КОМБО: 0';
-        botCombo.classList.toggle('active', activeEnemy.comboCount > 0);
-        if (activeEnemy.shieldBrokenTimer > 0) {
-          botShield.textContent = `ЩИТ СЛОМАН: ${(activeEnemy.shieldBrokenTimer / 60).toFixed(1)}с`;
+      const mainEnemy = enemies.find(f => f.hp > 0) || enemies[0];
+      if (mainEnemy) {
+        botMult.textContent = `+${mainEnemy.bonusPct}%`;
+        botMult.style.color = mainEnemy.bonusPct >= 50 ? '#facc15' : '#fb7185';
+        botCombo.textContent = mainEnemy.comboCount > 0 ? `КОМБО: ${mainEnemy.comboCount} 🔥` : 'КОМБО: 0';
+        botCombo.classList.toggle('active', mainEnemy.comboCount > 0);
+        if (mainEnemy.shieldBrokenTimer > 0) {
+          botShield.textContent = `ЩИТ СЛОМАН: ${(mainEnemy.shieldBrokenTimer / 60).toFixed(1)}с`;
           botShield.classList.add('broken');
         } else {
-          botShield.textContent = activeEnemy.isShielding ? 'ЩИТ: АКТИВЕН' : 'ЩИТ: ГОТОВ';
+          botShield.textContent = mainEnemy.isShielding ? 'ЩИТ: АКТИВЕН' : 'ЩИТ: ГОТОВ';
           botShield.classList.remove('broken');
         }
       } else {
         botMult.textContent = '+0%';
-        botMult.style.color = '#fb7185';
         botCombo.textContent = 'КОМБО: 0';
         botCombo.classList.remove('active');
-        botShield.textContent = 'ЩИТ: —';
+        botShield.textContent = 'ЩИТ: ГОТОВ';
         botShield.classList.remove('broken');
       }
     } else if (gameMode === 'practice') {
@@ -2453,7 +2662,7 @@
       p1HpText.textContent = 'БЕССМЕРТИЕ';
       botHpText.textContent = 'БЕССМЕРТИЕ';
       centerMainStat.textContent = `УРОН: ${practiceTotalDamage}`;
-      centerSubStat.textContent = 'РЕЖИМ ПРАКТИКИ';
+      centerSubStat.textContent = `ВРЕМЯ: ${timeStr}`;
 
       botMult.textContent = `+${opp.bonusPct}%`;
       botMult.style.color = opp.bonusPct >= 50 ? '#facc15' : '#fb7185';
@@ -2475,7 +2684,10 @@
 
       if (gameMode === 'survival') {
         centerMainStat.textContent = `УБИТО: ${survivalKills}`;
-        centerSubStat.textContent = `РЕКОРД: ${survivalBest}`;
+        centerSubStat.textContent = `РЕКОРД: ${survivalBest} • ${timeStr}`;
+      } else {
+        centerMainStat.textContent = timeStr;
+        centerSubStat.textContent = 'ВРЕМЯ РАУНДА';
       }
 
       botMult.textContent = `+${opp.bonusPct}%`;
@@ -2494,8 +2706,15 @@
 
     p1Mult.textContent = `+${me.bonusPct}%`;
     p1Mult.style.color = me.bonusPct >= 50 ? '#facc15' : '#38bdf8';
-    p1Combo.textContent = me.comboCount > 0 ? `КОМБО: ${me.comboCount} 🔥` : 'КОМБО: 0';
-    p1Combo.classList.toggle('active', me.comboCount > 0);
+
+    const airMultNow = (!me.grounded && me.airHits > 0) ? Math.pow(2, me.airHits) : 1;
+    if (airMultNow > 1) {
+      p1Combo.textContent = `КОМБО: ${me.comboCount} | ⚡x${airMultNow}`;
+      p1Combo.classList.add('active');
+    } else {
+      p1Combo.textContent = me.comboCount > 0 ? `КОМБО: ${me.comboCount} 🔥` : 'КОМБО: 0';
+      p1Combo.classList.toggle('active', me.comboCount > 0);
+    }
 
     if (me.shieldBrokenTimer > 0) {
       p1Shield.textContent = `ЩИТ СЛОМАН: ${(me.shieldBrokenTimer / 60).toFixed(1)}с`;
@@ -2601,6 +2820,7 @@
     animTick++;
 
     if (gameState === 'playing') {
+      matchElapsedMs = performance.now() - matchStartTime;
       fighters.forEach(f => f.update(fighters));
       updateProjectiles();
 

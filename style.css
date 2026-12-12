@@ -25,8 +25,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-/* Верхняя панель HUD — полностью убирается из потока в главном меню */
+}/* Верхняя панель HUD — полностью убирается из потока в главном меню */
 .hud {
   display: flex;
   justify-content: space-between;
@@ -101,8 +100,7 @@ body {
 }
 
 .p1-hp { background: linear-gradient(90deg, #0284c7, #38bdf8); }
-.bot-hp { background: linear-gradient(90deg, #fb7185, #e11d48); float: right; }
-/* Центральный блок HUD для режимов Выживания, Практики и Онлайн Арены */
+.bot-hp { background: linear-gradient(90deg, #fb7185, #e11d48); float: right; }/* Центральный блок HUD для режимов Выживания, Практики и Онлайн Арены */
 .center-hud {
   display: none;
   flex-direction: column;
@@ -208,8 +206,7 @@ body {
   background: rgba(244, 63, 94, 0.18);
   color: #fb7185;
   border: 1px solid rgba(244, 63, 94, 0.45);
-}
-/* Канвас */
+}/* Канвас */
 .canvas-box {
   position: relative;
   width: 100%;
@@ -225,8 +222,7 @@ canvas {
   display: block;
   width: 100%;
   height: 100%;
-}
-/* Оверлеи (Стартовое меню и Конец боя) */
+}/* Оверлеи (Стартовое меню и Конец боя) */
 .overlay {
   position: absolute;
   inset: 0;
@@ -298,8 +294,7 @@ canvas {
   border-width: 0 3px 3px 0;
   border-bottom-right-radius: 14px;
   border-color: #ec4899;
-}
-/* Блок логотипа: большие 3 буквы SCF и подпись Super Combo Fight */
+}/* Блок логотипа: большие 3 буквы SCF и подпись Super Combo Fight */
 .logo-block {
   display: flex;
   flex-direction: column;
@@ -360,8 +355,7 @@ canvas {
   text-transform: uppercase;
   color: #64748b;
   margin-bottom: -4px;
-}
-/* Выбор режима игры */
+}/* Выбор режима игры */
 .mode-group {
   display: flex;
   flex-wrap: wrap;
@@ -425,8 +419,7 @@ canvas {
   background: linear-gradient(180deg, rgba(168, 85, 247, 0.18), rgba(168, 85, 247, 0.05));
   color: #c084fc;
   box-shadow: 0 0 16px rgba(168, 85, 247, 0.22);
-}
-/* Блок сложности / информации о режиме / Арены */
+}/* Блок сложности / информации о режиме / Арены */
 .sub-panel {
   width: 100%;
   display: flex;
@@ -449,8 +442,7 @@ canvas {
 
 .mode-info-box strong {
   color: #facc15;
-}
-/* Поля и лобби Онлайн Арены */
+}/* Поля и лобби Онлайн Арены */
 .arena-connect-wrap {
   width: 100%;
   display: flex;
@@ -570,8 +562,8 @@ canvas {
 .diff-btn {
   position: relative;
   flex: 1;
-  min-width: 130px;
-  padding: 8px 10px;
+  min-width: 122px;
+  padding: 8px 8px;
   border-radius: 10px;
   background: rgba(23, 29, 46, 0.85);
   border: 1.5px solid #2d3756;
@@ -594,7 +586,7 @@ canvas {
 
 .diff-bars i {
   display: block;
-  width: 14px;
+  width: 12px;
   height: 4px;
   border-radius: 2px;
   background: #2e3856;
@@ -645,6 +637,17 @@ canvas {
 .diff-btn.selected[data-diff="hard"] .diff-bars i {
   background: #fb7185;
   box-shadow: 0 0 6px #fb7185;
+}
+
+.diff-btn.selected[data-diff="impossible"] {
+  border-color: #d946ef;
+  background: linear-gradient(180deg, rgba(217, 70, 239, 0.22), rgba(217, 70, 239, 0.06));
+  color: #f0abfc;
+  box-shadow: 0 0 22px rgba(217, 70, 239, 0.35);
+}
+.diff-btn.selected[data-diff="impossible"] .diff-bars i {
+  background: #e879f9;
+  box-shadow: 0 0 8px #d946ef;
 }
 
 .overlay h2 {
@@ -737,8 +740,7 @@ canvas {
   padding: 7px 14px;
   font-size: 12px;
   letter-spacing: 1px;
-}
-/* Подсказки управления */
+}/* Подсказки управления */
 .controls-bar {
   display: flex;
   flex-wrap: wrap;
